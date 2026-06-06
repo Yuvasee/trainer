@@ -142,7 +142,7 @@ For each captured answer:
 2. If **non-empty and unchanged** → leave it.
 3. If **non-empty and the user changed it** → show `old → new`, confirm, then overwrite.
 4. After capturing a `Current weight`, append a `weight` event:
-   `python -m tools.log add weight --set kg=<value>` so the trend tools see it.
+   `python3 -m tools.log add weight --set kg=<value>` so the trend tools see it.
 5. Update metadata dates (`Onboarded on` once; `Last re-assessed` / `Last reviewed` / `Set on` as appropriate, `YYYY-MM-DD`).
 
 ## Log event schema (for reference)

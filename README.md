@@ -74,19 +74,19 @@ Run from the repo root with Python 3.11+:
 
 ```bash
 # log an event (append-only, schema-validated)
-python -m tools.log add weight --set kg=82.4
-python -m tools.log add sleep  --set hours=7
-python -m tools.log list --type weight --since 2026-06-01
+python3 -m tools.log add weight --set kg=82.4
+python3 -m tools.log add sleep  --set hours=7
+python3 -m tools.log list --type weight --since 2026-06-01
 
 # the numbers (Mifflin-St Jeor, EMA trend, safe-rate verdict, projection)
-python -m tools.metrics --weight 80 --height 180 --age 30 --sex m \
+python3 -m tools.metrics --weight 80 --height 180 --age 30 --sex m \
     --activity active --target 75 --strategy cut targets
-python -m tools.metrics rate          # observed rate of change + safety verdict
-python -m tools.metrics projection    # time-to-goal from current trend
+python3 -m tools.metrics rate          # observed rate of change + safety verdict
+python3 -m tools.metrics projection    # time-to-goal from current trend
 
 # reporting
-python -m tools.report rollup --weeks 4   # weekly history summary
-python -m tools.report today              # (re)generate data/today.md
+python3 -m tools.report rollup --weeks 4   # weekly history summary
+python3 -m tools.report today              # (re)generate data/today.md
 ```
 
 Event types and fields are defined in `tools/schema.py` (the single source of
@@ -114,7 +114,7 @@ tools.
 ## Development
 
 ```bash
-python -m pytest tools/tests   # 86 tests
+python3 -m pytest tools/tests   # 86 tests
 ruff check tools
 pyright tools
 ```

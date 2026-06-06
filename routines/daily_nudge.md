@@ -25,7 +25,7 @@ in `tools/report.py` (the routine is orchestration, not calculation).
    "run onboarding" as the next action.
 2. **Recompute + write** in one call:
    ```bash
-   python -m tools.report today
+   python3 -m tools.report today
    ```
    `today` is the alias for `nudge --write`: it loads profile/goals + recent
    `log.jsonl`, reuses the EMA trend / rate-check / projection from
@@ -35,7 +35,7 @@ in `tools/report.py` (the routine is orchestration, not calculation).
 3. **(Optional) weekly context.** On the first run of an ISO week, also refresh
    the rollup for history compaction so the agent never re-reads the full log:
    ```bash
-   python -m tools.report rollup --weeks 8
+   python3 -m tools.report rollup --weeks 8
    ```
 4. **Graceful degradation.** `load_and_build_nudge` never raises on missing data:
    absent profile/goals/log are recorded as `missing` and the nudge still emits a
@@ -66,7 +66,7 @@ The delivery channel is intentionally deferred. To make this routine proactive
 later, keep steps 1–4 unchanged and add a final delivery step:
 
 - **Scheduler:** register the command on a daily timer — Claude Code `/schedule`,
-  a cron entry, or a launchd/systemd timer running `python -m tools.report today`
+  a cron entry, or a launchd/systemd timer running `python3 -m tools.report today`
   from the repo root.
 - **Delivery:** after the file is written, read `data/today.md` and send it via
   email/push/Slack webhook. This is the only new side effect; the compute path

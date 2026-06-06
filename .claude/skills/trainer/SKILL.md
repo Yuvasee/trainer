@@ -63,8 +63,8 @@ programmatically.
 Call whenever the user reports an event. One event per call. The path override
 (`--log`, alias `--path`) is a parent arg and must precede `add`/`list`.
 ```
-python -m tools.log [--log FILE] add <type> --set key=value [--set key=value ...] [--ts ISO8601]
-python -m tools.log [--log FILE] list [--type <type>] [--since DATE] [--until DATE]
+python3 -m tools.log [--log FILE] add <type> --set key=value [--set key=value ...] [--ts ISO8601]
+python3 -m tools.log [--log FILE] list [--type <type>] [--since DATE] [--until DATE]
 ```
 Event types & fields (✱ = required; others optional, type-checked if present):
 - `weight` — `kg`✱
@@ -75,8 +75,8 @@ Event types & fields (✱ = required; others optional, type-checked if present):
 - `recovery` — `soreness, stress, notes` (all optional, but log **at least one**)
 - `note` — `text`✱
 
-Example: `python -m tools.log add weight --set kg=82.4`
-Custom file: `python -m tools.log --log data/log.jsonl add sleep --set hours=7`
+Example: `python3 -m tools.log add weight --set kg=82.4`
+Custom file: `python3 -m tools.log --log data/log.jsonl add sleep --set hours=7`
 
 ### `tools/metrics.py` — all the numbers (Mifflin-St Jeor, EMA, rate, projection)
 Reads `log.jsonl` + `profile.md` + `goals.md`. Subcommands:
@@ -89,24 +89,24 @@ Reads `log.jsonl` + `profile.md` + `goals.md`. Subcommands:
 
 Override flags are **parent args** — put them **before** the subcommand.
 ```
-python -m tools.metrics [--json] targets
-python -m tools.metrics [--json] trend
-python -m tools.metrics [--json] rate
-python -m tools.metrics [--json] projection
-python -m tools.metrics [--json] report
+python3 -m tools.metrics [--json] targets
+python3 -m tools.metrics [--json] trend
+python3 -m tools.metrics [--json] rate
+python3 -m tools.metrics [--json] projection
+python3 -m tools.metrics [--json] report
 ```
 Per-field overrides (`--weight --height --age --sex --activity --target
 --strategy`) are also parent args and enable what-if questions without editing
-files — e.g. `python -m tools.metrics --weight 80 --activity active targets`.
+files — e.g. `python3 -m tools.metrics --weight 80 --activity active targets`.
 A fully-specified what-if works even against an empty/missing profile/goals.
 
 ### `tools/report.py` — rollups + the daily nudge
 - `rollup [--weeks N]` — weekly history summary (also use to compact long history into context).
 - `nudge` — compute today's "what now?" (stdout). `today` / `nudge --write` writes `data/today.md`.
 ```
-python -m tools.report rollup --weeks 4
-python -m tools.report nudge
-python -m tools.report today          # regenerate data/today.md
+python3 -m tools.report rollup --weeks 4
+python3 -m tools.report nudge
+python3 -m tools.report today          # regenerate data/today.md
 ```
 `report.py` degrades gracefully on missing data (records what's missing, never crashes).
 

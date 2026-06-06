@@ -35,7 +35,7 @@ If SKILL.md and this file ever disagree, **SKILL.md wins** for agent behavior.
 5. **Justify from knowledge** via `INDEX.md`.
 6. **Answer** with one concrete next action + why + what-to-watch-for.
 7. **Persist** durable changes through the data contract; refresh `data/today.md`
-   (`python -m tools.report today`) after a plan/goal change.
+   (`python3 -m tools.report today`) after a plan/goal change.
 
 ## Data contracts (`data/`)
 
@@ -67,7 +67,7 @@ parenthetical hints dropped) but keep the template wording. Enum values:
 Run from repo root. Paths default to `data/`; override with
 `--log/--profile/--goals` (or `$TRAINER_LOG_PATH`). These overrides — and the
 `metrics.py` what-if flags (`--weight` etc.) — are **parent args that precede
-the subcommand**, e.g. `python -m tools.metrics --weight 80 targets`. Add
+the subcommand**, e.g. `python3 -m tools.metrics --weight 80 targets`. Add
 `--json` to read fields back programmatically. Full call signatures in SKILL.md.
 
 - `tools/log.py` — append/query the event log. Required fields in **bold**,
@@ -77,7 +77,7 @@ the subcommand**, e.g. `python -m tools.metrics --weight 80 targets`. Add
   `steps {**count**}`, `recovery {soreness, stress, notes}` (all optional but
   log ≥ 1), `note {**text**}`. Schema in `tools/schema.py`. Path override is the
   parent arg `--log` (alias `--path`), **before** the subcommand, e.g.
-  `python -m tools.log --log data/log.jsonl add weight --set kg=80`.
+  `python3 -m tools.log --log data/log.jsonl add weight --set kg=80`.
 - `tools/metrics.py` — `targets` / `trend` / `rate` / `projection` / `report`
   (Mifflin-St Jeor BMR/TDEE, goal calories+macros, EMA trend, rate-safety
   verdict, time-to-goal). Pure deterministic functions.
@@ -93,7 +93,7 @@ run metrics/report → write `today.md`); no external delivery in the MVP.
 - **Python:** after editing any `.py`, run `pyright` and `ruff` and fix all
   errors. Tests must exercise real functionality (no mocks) and stay green.
   Main functions on top, helpers below; global imports at the top.
-- **Run tests:** `python -m pytest tools/tests -q` (uses `.venv`).
+- **Run tests:** `python3 -m pytest tools/tests -q` (uses `.venv`).
 - Keep computation in the tools and reasoning in the knowledge files; the model
   orchestrates and explains — it does not calculate.
 

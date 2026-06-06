@@ -4,7 +4,7 @@
 
 ## How to use
 - Match the user's situation to a topic line, then open the named file (optionally jump to the section).
-- Prefer the tools (`tools/metrics.py`, `tools/report.py`) for any number; use knowledge files for the *why* and the *targets*.
+- Prefer the tools (`cli.py metrics`, `cli.py report`) for any number; use knowledge files for the *why* and the *targets*.
 - Safety always wins: if a `safety.md` trigger fires, act on it before any programming.
 
 ## training.md — Training methodology

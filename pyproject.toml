@@ -8,19 +8,16 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.6", "pyright>=1.1"]
 
-[tool.setuptools]
-packages = ["tools"]
-
 [tool.ruff]
 line-length = 88
 target-version = "py311"
-src = ["tools"]
+src = [".claude/skills/trainer/tools"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.pyright]
-include = ["tools"]
+include = [".claude/skills/trainer/tools"]
 venvPath = "."
 venv = ".venv"
 pythonVersion = "3.11"
@@ -28,5 +25,6 @@ typeCheckingMode = "standard"
 reportMissingImports = true
 
 [tool.pytest.ini_options]
-testpaths = ["tools/tests"]
+pythonpath = [".claude/skills/trainer"]
+testpaths = [".claude/skills/trainer/tools/tests"]
 addopts = "-q"

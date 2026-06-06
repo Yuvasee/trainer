@@ -8,14 +8,20 @@
 
 ## When to run this flow
 
+> **Onboarding starts with `init`.** Before the first interview, run
+> `python3 tools/cli.py init` (from this skill's directory) to create the data
+> home `~/.trainer/` and seed `profile.md` / `goals.md` / `plan.md` from the
+> bundled templates. The interview then writes those files in place; nothing is
+> stored in the repo. Override the location with `$TRAINER_HOME`.
+
 | Mode | Trigger | Scope |
 |------|---------|-------|
-| **Onboard** | `profile.md` / `goals.md` are mostly empty (no `Onboarded on`). | Full profile + goals, then generate `plan.md` + first `today.md`. |
+| **Onboard** | `profile.md` / `goals.md` are mostly empty (no `Onboarded on`). | `cli.py init`, then full profile + goals, then generate `plan.md` + first `today.md`. |
 | **Re-assess** | A material change is reported or detected (see triggers below). | Only the affected section(s); confirm + rewrite the changed fields. |
 | **Check-in** | Periodic (≈ every 1–2 weeks) or when the user asks "how am I doing?". | Light: confirm a few lifestyle/adherence fields, refresh goals review date. |
 
 ### Auto-suggest a re-interview when
-- **Goal/strategy drift:** user states a new target weight/shape, or `tools/metrics.py rate` flags the observed rate as unsafe or stalled for ≥ 2 weeks.
+- **Goal/strategy drift:** user states a new target weight/shape, or `cli.py metrics rate` flags the observed rate as unsafe or stalled for ≥ 2 weeks.
 - **Context change:** new injury/limitation, equipment or training-environment change, schedule change, dietary change.
 - **Staleness:** `goals.md` `Last reviewed` or `profile.md` `Last re-assessed` is > 4 weeks old.
 - **Big body change:** logged weight has moved a lot vs the profile `Current weight`.
@@ -23,12 +29,12 @@
 
 ## Operating rules (all modes)
 
-1. **Read before asking.** Load `data/profile.md` and `data/goals.md` first. Treat any non-empty field as *known* — do not re-ask it; at most confirm it during re-assess/check-in.
+1. **Read before asking.** Load `~/.trainer/profile.md` and `~/.trainer/goals.md` first (run `cli.py init` if the data home doesn't exist yet). Treat any non-empty field as *known* — do not re-ask it; at most confirm it during re-assess/check-in.
 2. **Idempotent / partial.** Ask only for empty or changed fields. The user may answer "skip" or "later" — leave the field empty (empty = "not yet known").
 3. **One thing at a time, plain language.** Short, conversational questions. Don't dump the whole form. Offer the allowed choices for enum fields (below).
 4. **Confirm before overwrite.** Never overwrite a non-empty durable field without showing old → new and getting a yes.
-5. **Write through the data contract.** Edit `data/profile.md` / `data/goals.md` using the **exact bullet keys** below — the Python tools parse `- Key: value` lines, so wording matters. Also append a `weight` event to `log.jsonl` (via `tools/log.py`) when a current weight is captured, so the trend tools see it.
-6. **Don't calculate in your head.** After writing fields, call the tools (`tools/metrics.py`, `tools/report.py`) for any numbers — targets, rate checks, projections.
+5. **Write through the data contract.** Edit `~/.trainer/profile.md` / `~/.trainer/goals.md` using the **exact bullet keys** below — the Python tools parse `- Key: value` lines, so wording matters. Also append a `weight` event to `~/.trainer/log.jsonl` (via `cli.py log`) when a current weight is captured, so the trend tools see it.
+6. **Don't calculate in your head.** After writing fields, call the tools (`cli.py metrics`, `cli.py report`) for any numbers — targets, rate checks, projections.
 7. **Safety first.** If an answer trips a `knowledge/safety.md` trigger (red-flag symptom, disordered-eating signal, unsafe target rate), stop the data-gathering and follow the safety posture before continuing. Keep the "not medical advice" stance.
 
 ## Graceful degradation — function before the profile is complete
@@ -36,7 +42,7 @@
 The agent must be useful even with a half-empty profile. Priority order for the
 **next most valuable missing datum**:
 
-1. `Current weight (kg)` + `Height (cm)` + `Age` + `Sex` + `Activity level` → unlocks BMR/TDEE & calorie/macro targets (`metrics.py targets`).
+1. `Current weight (kg)` + `Height (cm)` + `Age` + `Sex` + `Activity level` → unlocks BMR/TDEE & calorie/macro targets (`cli.py metrics targets`).
 2. `Target weight (kg)` + `Strategy` → unlocks rate-check + projection ("what now?").
 3. `Training environment` + `Equipment available` + `Injuries / limitations` → unlocks a concrete training week in `plan.md`.
 4. Everything else (steps, sleep, stress, preferences) → refines, not blocks.
@@ -49,7 +55,7 @@ inline, compute, and continue — don't force a full interview.
 These keys must match what the tools parse. Parsing is tolerant (case-insensitive,
 parenthetical hints like `(cm)` are dropped), but **keep the template wording**.
 
-### `data/profile.md`
+### `~/.trainer/profile.md`
 ```
 ## Identity & body
 - Name:
@@ -79,7 +85,7 @@ parenthetical hints like `(cm)` are dropped), but **keep the template wording**.
 - Last re-assessed:          # YYYY-MM-DD, update every run that changes a field
 ```
 
-### `data/goals.md`
+### `~/.trainer/goals.md`
 ```
 ## Primary goal
 - Target weight (kg):        # number → metrics projection/rate target
@@ -125,7 +131,7 @@ Allowed enum values (offer these as choices):
 ### B. Goals set (Onboard + whenever goals change)
 1. Target weight, and what "shape" you're after? Optional target date?
 2. Strategy — cut, recomp, or lean-bulk? (explain briefly; or recommend one from profile + `knowledge/nutrition.md §7`).
-3. Target rate of change (kg/week)? *(then run `metrics.py rate` / safety check; flag if unsafe per `knowledge/safety.md §1`).*
+3. Target rate of change (kg/week)? *(then run `cli.py metrics rate` / safety check; flag if unsafe per `knowledge/safety.md §1`).*
 4. Priority — fat loss / strength / endurance / general health?
 5. Time available per week, hard constraints, and non-negotiables?
 
@@ -142,19 +148,19 @@ For each captured answer:
 2. If **non-empty and unchanged** → leave it.
 3. If **non-empty and the user changed it** → show `old → new`, confirm, then overwrite.
 4. After capturing a `Current weight`, append a `weight` event:
-   `python3 -m tools.log add weight --set kg=<value>` so the trend tools see it.
+   `python3 tools/cli.py log add weight --set kg=<value>` so the trend tools see it.
 5. Update metadata dates (`Onboarded on` once; `Last re-assessed` / `Last reviewed` / `Set on` as appropriate, `YYYY-MM-DD`).
 
 ## Log event schema (for reference)
 
-`log.jsonl` events the agent may append during/after intake (via `tools/log.py`):
+`~/.trainer/log.jsonl` events the agent may append during/after intake (via `cli.py log`):
 `weight {kg}`, `workout {kind, duration_min, notes}`, `meal {kcal, protein_g, notes}`,
 `sleep {hours, quality}`, `steps {count}`, `recovery {soreness, stress, notes}`,
 `note {text}`. The log is **append-only** — never rewrite history.
 
 ## After the interview
 
-1. Run `tools/metrics.py` (targets/rate/projection) on the now-current profile + goals.
-2. (Re)generate `data/plan.md` from profile + goals + `knowledge/` (nutrition targets, training week respecting equipment/injuries), and append an entry to its **Adaptation log** explaining why.
-3. Run `tools/report.py today` to refresh `data/today.md`.
+1. Run `cli.py metrics` (targets/rate/projection) on the now-current profile + goals.
+2. (Re)generate `~/.trainer/plan.md` from profile + goals + `knowledge/` (nutrition targets, training week respecting equipment/injuries), and append an entry to its **Adaptation log** explaining why.
+3. Run `cli.py report today` to refresh `~/.trainer/today.md`.
 4. Give the user one concrete "what now?" action with its justification.

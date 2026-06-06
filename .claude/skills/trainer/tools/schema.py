@@ -1,7 +1,8 @@
 """Shared event/log schema for the trainer agent.
 
-The durable history lives in ``data/log.jsonl`` as an append-only stream of
-JSON objects (one per line). Every event shares a small common envelope
+The durable history lives in ``log.jsonl`` under the data home (``~/.trainer``
+by default; see :mod:`tools.paths`) as an append-only stream of JSON objects
+(one per line). Every event shares a small common envelope
 (``ts`` + ``type``) and carries type-specific fields. This module is the single
 source of truth for what a valid event looks like; tools import from here so the
 log format never drifts between writer and reader.

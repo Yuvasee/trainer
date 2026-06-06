@@ -141,9 +141,11 @@ def test_unknown_filter_type_rejected(tmp_path: Path) -> None:
 def test_resolve_log_path_precedence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("TRAINER_HOME", str(home))
     explicit = tmp_path / "explicit.jsonl"
     assert resolve_log_path(explicit) == explicit
     monkeypatch.setenv(ENV_VAR, str(tmp_path / "env.jsonl"))
     assert resolve_log_path() == tmp_path / "env.jsonl"
     monkeypatch.delenv(ENV_VAR, raising=False)
-    assert resolve_log_path() == Path("data/log.jsonl")
+    assert resolve_log_path() == home / "log.jsonl"

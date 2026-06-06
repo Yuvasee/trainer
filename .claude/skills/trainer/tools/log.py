@@ -1,7 +1,8 @@
 """Append-only event log for the trainer agent.
 
-The durable history lives in ``data/log.jsonl`` as a stream of JSON objects,
-one per line. This module is the *only* sanctioned way to write to that file:
+The durable history lives in ``log.jsonl`` under the data home (``~/.trainer``
+by default; see :mod:`tools.paths`) as a stream of JSON objects, one per line.
+This module is the *only* sanctioned way to write to that file:
 every event is validated against :mod:`tools.schema` before a single line is
 appended, and existing lines are never rewritten or truncated. Read helpers
 return typed events and tolerate the occasional corrupt line so a single bad
@@ -23,6 +24,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from tools.paths import ensure_home, log_path
 from tools.schema import (
     EVENT_TYPES,
     Event,
@@ -32,7 +34,6 @@ from tools.schema import (
     validate_event,
 )
 
-DEFAULT_LOG_PATH = Path("data/log.jsonl")
 ENV_VAR = "TRAINER_LOG_PATH"
 
 DateLike = str | date | datetime
@@ -58,6 +59,8 @@ def append_event(event: Event, path: Path | None = None) -> Event:
     """
     validated = validate_event(event)
     target = resolve_log_path(path)
+    if path is None and os.environ.get(ENV_VAR) is None:
+        ensure_home()
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(validated, ensure_ascii=False)
     with target.open("a", encoding="utf-8") as fh:
@@ -136,13 +139,18 @@ def iter_events(
 
 
 def resolve_log_path(path: Path | None = None) -> Path:
-    """Resolve the log path: explicit arg, then ``$TRAINER_LOG_PATH``, then default."""
+    """Resolve the log path: explicit arg, then ``$TRAINER_LOG_PATH``, then home.
+
+    The default lives under the data home (``~/.trainer/log.jsonl``); the
+    ``$TRAINER_LOG_PATH`` override is kept as a higher-priority, log-specific
+    back-compat hook.
+    """
     if path is not None:
         return Path(path)
     env = os.environ.get(ENV_VAR)
     if env:
         return Path(env)
-    return DEFAULT_LOG_PATH
+    return log_path()
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         "--log",
         dest="path",
         default=None,
-        help="log file (default: data/log.jsonl or $TRAINER_LOG_PATH)",
+        help="log file (default: ~/.trainer/log.jsonl or $TRAINER_LOG_PATH)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 

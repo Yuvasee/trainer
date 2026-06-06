@@ -1,8 +1,9 @@
 """Deterministic fitness metrics for the trainer agent.
 
 Pure, side-effect-free computation built on top of the durable log
-(:mod:`tools.log`) and the markdown profile/goals state (``data/profile.md``,
-``data/goals.md``). Everything here is a deterministic function of its inputs:
+(:mod:`tools.log`) and the markdown profile/goals state (``profile.md`` /
+``goals.md`` under the data home; see :mod:`tools.paths`). Everything here is a
+deterministic function of its inputs:
 no randomness, no clock reads inside the math, no network. That makes the
 numbers reproducible and unit-testable against hand-computed fixtures, and lets
 ``report.py`` and the agent's recommendation layer trust them.
@@ -33,6 +34,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from tools.log import read_events
+from tools.paths import goals_path, profile_path
 from tools.schema import WeightEvent
 
 Sex = Literal["male", "female"]
@@ -54,9 +56,6 @@ ProjectionStatus = Literal[
     "wrong_direction",
     "no_trend",
 ]
-
-DEFAULT_PROFILE_PATH = Path("data/profile.md")
-DEFAULT_GOALS_PATH = Path("data/goals.md")
 
 DEFAULT_SPAN_DAYS = 10
 DEFAULT_WINDOW_DAYS = 28
@@ -340,8 +339,8 @@ def parse_kv_markdown(text: str) -> dict[str, str]:
 
 
 def load_profile(path: Path | None = None) -> Profile:
-    """Read and validate ``data/profile.md`` into a typed :class:`Profile`."""
-    fields = parse_kv_markdown(_read_text(path or DEFAULT_PROFILE_PATH))
+    """Read and validate the profile (``~/.trainer/profile.md``) into a Profile."""
+    fields = parse_kv_markdown(_read_text(path or profile_path()))
     return Profile(
         weight_kg=_to_float(fields.get("current weight"), "current weight"),
         height_cm=_to_float(fields.get("height"), "height"),
@@ -355,8 +354,8 @@ def load_profile(path: Path | None = None) -> Profile:
 
 
 def load_goals(path: Path | None = None) -> Goals:
-    """Read and validate ``data/goals.md`` into a typed :class:`Goals`."""
-    fields = parse_kv_markdown(_read_text(path or DEFAULT_GOALS_PATH))
+    """Read and validate the goals (``~/.trainer/goals.md``) into a Goals."""
+    fields = parse_kv_markdown(_read_text(path or goals_path()))
     raw_target = fields.get("target weight")
     return Goals(
         target_kg=_to_float(raw_target, "target weight") if raw_target else None,
@@ -376,9 +375,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="metrics", description="Deterministic trainer metrics."
     )
-    parser.add_argument("--log", default=None, help="weight log (default log.jsonl)")
-    parser.add_argument("--profile", default=None, help="default data/profile.md")
-    parser.add_argument("--goals", default=None, help="default data/goals.md")
+    parser.add_argument(
+        "--log", default=None, help="weight log (default ~/.trainer/log.jsonl)"
+    )
+    parser.add_argument("--profile", default=None, help="default ~/.trainer/profile.md")
+    parser.add_argument("--goals", default=None, help="default ~/.trainer/goals.md")
     parser.add_argument("--json", action="store_true", help="emit JSON")
     parser.add_argument("--weight", type=float, default=None)
     parser.add_argument("--height", type=float, default=None)
@@ -608,7 +609,7 @@ def _resolve_profile(args: argparse.Namespace) -> Profile:
     so a fully-specified what-if (``--weight --height --age --sex --activity``)
     works even against an empty or partial ``profile.md``.
     """
-    fields = _read_state_fields(_opt_path(args.profile) or DEFAULT_PROFILE_PATH)
+    fields = _read_state_fields(_opt_path(args.profile) or profile_path())
     return Profile(
         weight_kg=_float_or(
             args.weight, fields.get("current weight"), "current weight"
@@ -630,7 +631,7 @@ def _resolve_profile(args: argparse.Namespace) -> Profile:
 
 def _resolve_goals(args: argparse.Namespace) -> Goals:
     """Merge CLI overrides over ``goals.md``; strategy is required, target optional."""
-    fields = _read_state_fields(_opt_path(args.goals) or DEFAULT_GOALS_PATH)
+    fields = _read_state_fields(_opt_path(args.goals) or goals_path())
     raw_target = fields.get("target weight")
     file_target = (
         _to_float(raw_target, "target weight") if raw_target else None

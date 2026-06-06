@@ -1,0 +1,32 @@
+[project]
+name = "trainer"
+version = "0.1.0"
+description = "Personal fitness trainer agent: Claude Code skill + data files + deterministic Python toolset."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6", "pyright>=1.1"]
+
+[tool.setuptools]
+packages = ["tools"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+src = ["tools"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pyright]
+include = ["tools"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+reportMissingImports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tools/tests"]
+addopts = "-q"

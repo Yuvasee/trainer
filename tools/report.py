@@ -1,0 +1,816 @@
+"""Weekly rollups + daily 'what now?' nudge for the trainer agent.
+
+Composition layer over :mod:`tools.log` (events) and :mod:`tools.metrics`
+(math). Two jobs: summarize history into per-ISO-week rollups (also used for
+context compaction so the agent never re-reads the full log), and compose
+profile/goals/log/metrics into a :class:`DailyNudge` rendered to
+``data/today.md``.
+
+Pure functions return frozen dataclasses; markdown rendering is a separate,
+side-effect-free function of those dataclasses, so rollup math and nudge
+composition are unit-testable and the agent/routine consume structured data
+rather than scraping prose. This module owns aggregation, nudge composition and
+rendering only — it never writes events (:mod:`tools.log`) nor re-derives metric
+formulas (:mod:`tools.metrics`). The single side-effecting write is
+:func:`write_today`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from datetime import date, timedelta
+from pathlib import Path
+from typing import cast
+
+from tools.log import read_events
+from tools.metrics import (
+    BmrTdee,
+    Goals,
+    MacroTargets,
+    MetricsInputError,
+    Profile,
+    Projection,
+    RateCheck,
+    WeightTrend,
+    compute_bmr_tdee,
+    compute_macros,
+    load_goals,
+    load_profile,
+    project_to_goal,
+    rate_of_change,
+    weight_trend,
+)
+from tools.schema import Event, WeightEvent
+
+DEFAULT_TODAY_PATH = Path("data/today.md")
+DEFAULT_ROLLUP_WEEKS = 8
+DEFAULT_SPAN_DAYS = 10
+
+_PROTEIN_LOW_FRAC = 0.85  # flag when avg protein < 85% of target
+_SLEEP_LOW_HOURS = 7.0
+_HIGH_SORENESS = 4.0
+_LOW_MEAL_DAYS = 2
+
+
+class ReportError(Exception):
+    """Caller-facing failure (e.g. cannot write today.md)."""
+
+
+# ---------------------------------------------------------------------------
+# Public result types — per-type weekly aggregates
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WeightSummary:
+    logged_days: int
+    avg_kg: float | None
+    start_ema_kg: float | None
+    end_ema_kg: float | None
+    ema_delta_kg: float | None
+
+
+@dataclass(frozen=True)
+class MealSummary:
+    logged_days: int
+    total_kcal: float
+    total_protein_g: float
+    avg_kcal_per_logged_day: float | None
+    avg_protein_per_logged_day: float | None
+    meal_count: int
+
+
+@dataclass(frozen=True)
+class WorkoutSummary:
+    count: int
+    total_minutes: float
+    by_kind: tuple[tuple[str, int], ...]
+    minutes_by_kind: tuple[tuple[str, float], ...]
+
+
+@dataclass(frozen=True)
+class SleepSummary:
+    logged_nights: int
+    avg_hours: float | None
+    avg_quality: float | None
+
+
+@dataclass(frozen=True)
+class StepsSummary:
+    logged_days: int
+    avg_steps: float | None
+    total_steps: int
+
+
+@dataclass(frozen=True)
+class RecoverySummary:
+    logged_days: int
+    avg_soreness: float | None
+    avg_stress: float | None
+
+
+@dataclass(frozen=True)
+class WeeklyRollup:
+    iso_year: int
+    iso_week: int
+    week_start: date
+    week_end: date
+    partial: bool
+    days_with_any_event: int
+    weight: WeightSummary
+    meals: MealSummary
+    workouts: WorkoutSummary
+    sleep: SleepSummary
+    steps: StepsSummary
+    recovery: RecoverySummary
+    notes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class HistorySummary:
+    weeks: tuple[WeeklyRollup, ...]
+    first_week_start: date | None
+    last_week_start: date | None
+
+
+# ---------------------------------------------------------------------------
+# Public result types — daily nudge
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NudgeFlag:
+    """One actionable observation. ``severity`` drives ordering/emphasis."""
+
+    code: str
+    severity: int  # 1 info, 2 watch, 3 act
+    message: str
+
+
+@dataclass(frozen=True)
+class DailyNudge:
+    as_of: date
+    headline: str
+    bmr_tdee: BmrTdee | None
+    macros: MacroTargets | None
+    trend: WeightTrend | None
+    rate: RateCheck | None
+    projection: Projection | None
+    recent_week: WeeklyRollup | None
+    flags: tuple[NudgeFlag, ...]
+    missing: tuple[str, ...]
+    degraded: bool
+
+
+# ---------------------------------------------------------------------------
+# Public API — rollups (pure)
+# ---------------------------------------------------------------------------
+
+
+def summarize_week(
+    events: Sequence[Event],
+    *,
+    week_start: date,
+    today: date | None = None,
+    trend: WeightTrend | None = None,
+) -> WeeklyRollup:
+    """Aggregate one ISO week (Mon..Sun starting ``week_start``) into a rollup.
+
+    ``events`` may span more than the week; only events whose ``ts`` date falls
+    in ``[week_start, week_start + 6]`` are counted. ``trend`` (optional)
+    supplies EMA for :class:`WeightSummary`; if omitted the EMA fields are
+    ``None`` but ``avg_kg`` is still computed. ``partial`` is ``True`` when the
+    week reaches today or beyond.
+    """
+    today = today or date.today()
+    week_end = week_start + timedelta(days=6)
+    in_week = [ev for ev in events if week_start <= _event_day(ev) <= week_end]
+
+    by_type: dict[str, list[Event]] = defaultdict(list)
+    for ev in in_week:
+        by_type[ev["type"]].append(ev)
+
+    iso_year, iso_week, _ = week_start.isocalendar()
+    days_with_event = len({_event_day(ev) for ev in in_week})
+    return WeeklyRollup(
+        iso_year=iso_year,
+        iso_week=iso_week,
+        week_start=week_start,
+        week_end=week_end,
+        partial=week_end >= today,
+        days_with_any_event=days_with_event,
+        weight=_weight_summary(by_type["weight"], week_start, week_end, trend),
+        meals=_meal_summary(by_type["meal"]),
+        workouts=_workout_summary(by_type["workout"]),
+        sleep=_sleep_summary(by_type["sleep"]),
+        steps=_steps_summary(by_type["steps"]),
+        recovery=_recovery_summary(by_type["recovery"]),
+        notes=tuple(str(ev["text"]) for ev in by_type["note"]),  # type: ignore[typeddict-item]
+    )
+
+
+def weekly_rollups(
+    path: Path | None = None,
+    *,
+    weeks: int = DEFAULT_ROLLUP_WEEKS,
+    today: date | None = None,
+    events: Sequence[Event] | None = None,
+    span_days: int = DEFAULT_SPAN_DAYS,
+) -> HistorySummary:
+    """Last ``weeks`` ISO weeks as a contiguous oldest->newest summary.
+
+    Reads via :func:`tools.log.read_events` when ``events`` is ``None``,
+    date-bounded to the window so the whole log is not scanned. Empty
+    intervening weeks are emitted as zero-count rollups (no holes), giving the
+    regular grid that context compaction wants.
+    """
+    if weeks < 1:
+        raise ReportError("weeks must be >= 1")
+    today = today or date.today()
+    last_week_start = _week_start(today)
+    first_week_start = last_week_start - timedelta(weeks=weeks - 1)
+
+    if events is None:
+        events = read_events(
+            path=path, start=first_week_start, end=last_week_start + timedelta(days=6)
+        )
+
+    weight_events = [cast(WeightEvent, ev) for ev in events if ev["type"] == "weight"]
+    trend = weight_trend(weight_events, span_days=span_days) if weight_events else None
+
+    rollups = tuple(
+        summarize_week(
+            events,
+            week_start=first_week_start + timedelta(weeks=i),
+            today=today,
+            trend=trend,
+        )
+        for i in range(weeks)
+    )
+    return HistorySummary(
+        weeks=rollups,
+        first_week_start=first_week_start,
+        last_week_start=last_week_start,
+    )
+
+
+def history_summary(
+    path: Path | None = None,
+    *,
+    weeks: int = DEFAULT_ROLLUP_WEEKS,
+    today: date | None = None,
+) -> HistorySummary:
+    """Thin alias of :func:`weekly_rollups` for the compaction call-site name."""
+    return weekly_rollups(path, weeks=weeks, today=today)
+
+
+# ---------------------------------------------------------------------------
+# Public API — nudge (pure composition)
+# ---------------------------------------------------------------------------
+
+
+def build_nudge(
+    *,
+    profile: Profile | None,
+    goals: Goals | None,
+    recent: WeeklyRollup | None,
+    trend: WeightTrend | None,
+    today: date | None = None,
+    missing: Sequence[str] = (),
+) -> DailyNudge:
+    """Compose a :class:`DailyNudge` from already-loaded inputs.
+
+    Pure: no I/O and no clock except the ``today`` default. Any ``None`` input
+    degrades gracefully — missing prerequisites are recorded in ``missing``
+    instead of raising.
+    """
+    today = today or date.today()
+    missing_set = list(missing)
+
+    bmr_tdee: BmrTdee | None = None
+    macros: MacroTargets | None = None
+    strategy = goals.strategy if goals is not None else "recomp"
+    if profile is not None:
+        bmr_tdee = compute_bmr_tdee(
+            weight_kg=profile.weight_kg,
+            height_cm=profile.height_cm,
+            age=profile.age,
+            sex=profile.sex,
+            activity=profile.activity,
+        )
+        macros = compute_macros(
+            weight_kg=profile.weight_kg,
+            tdee=bmr_tdee.tdee,
+            bmr=bmr_tdee.bmr,
+            strategy=strategy,
+        )
+    elif "profile" not in missing_set:
+        missing_set.append("profile")
+
+    rate: RateCheck | None = None
+    projection: Projection | None = None
+    if trend is not None:
+        rate = rate_of_change(trend)
+        if goals is not None and goals.target_kg is not None:
+            projection = project_to_goal(trend, target_kg=goals.target_kg)
+        elif "goals.target_kg" not in missing_set:
+            missing_set.append("goals.target_kg")
+    elif "log:weight" not in missing_set:
+        missing_set.append("log:weight")
+
+    flags = _derive_flags(
+        macros=macros, rate=rate, projection=projection, recent=recent
+    )
+    headline = _headline(
+        flags=flags,
+        projection=projection,
+        macros=macros,
+        missing=missing_set,
+    )
+    return DailyNudge(
+        as_of=today,
+        headline=headline,
+        bmr_tdee=bmr_tdee,
+        macros=macros,
+        trend=trend,
+        rate=rate,
+        projection=projection,
+        recent_week=recent,
+        flags=flags,
+        missing=tuple(missing_set),
+        degraded=bool(missing_set),
+    )
+
+
+def load_and_build_nudge(
+    *,
+    log_path: Path | None = None,
+    profile_path: Path | None = None,
+    goals_path: Path | None = None,
+    today: date | None = None,
+    span_days: int = DEFAULT_SPAN_DAYS,
+) -> DailyNudge:
+    """I/O wrapper: load profile/goals/log, compute trend + most-recent week.
+
+    Each load failure is caught and recorded in ``missing`` rather than raised,
+    so a half-onboarded user still gets a nudge.
+    """
+    today = today or date.today()
+    missing: list[str] = []
+
+    profile: Profile | None = None
+    try:
+        profile = load_profile(profile_path)
+    except MetricsInputError:
+        missing.append("profile")
+
+    goals: Goals | None = None
+    try:
+        goals = load_goals(goals_path)
+    except MetricsInputError:
+        missing.append("goals")
+
+    events = read_events(path=log_path)
+    weight_events = [cast(WeightEvent, ev) for ev in events if ev["type"] == "weight"]
+    trend = weight_trend(weight_events, span_days=span_days) if weight_events else None
+
+    recent = summarize_week(
+        events, week_start=_week_start(today), today=today, trend=trend
+    )
+    return build_nudge(
+        profile=profile,
+        goals=goals,
+        recent=recent,
+        trend=trend,
+        today=today,
+        missing=missing,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Public API — rendering (pure: dataclass -> str)
+# ---------------------------------------------------------------------------
+
+
+def render_nudge(nudge: DailyNudge) -> str:
+    """Render a :class:`DailyNudge` as the markdown body for ``data/today.md``."""
+    lines = [
+        f"# Today — {nudge.as_of.isoformat()}",
+        "> Generated by tools/report.py. Overwritten each run; do not edit by hand.",
+        "",
+        f"**What now?** {nudge.headline}",
+        "",
+        "## Targets",
+    ]
+    if nudge.macros is not None and nudge.bmr_tdee is not None:
+        m, bt = nudge.macros, nudge.bmr_tdee
+        floor = " [BMR floor]" if m.bmr_floored else ""
+        lines.append(
+            f"- Calories: {m.kcal:.0f} kcal (TDEE {bt.tdee:.0f}, {m.strategy}){floor}"
+        )
+        lines.append(
+            f"- Protein {m.protein_g:.0f} g · Fat {m.fat_g:.0f} g · "
+            f"Carbs {m.carbs_g:.0f} g"
+        )
+    else:
+        lines.append(
+            f"- Targets unavailable — profile incomplete ({_join(nudge.missing)})."
+        )
+
+    lines += ["", "## Trend & rate"]
+    if nudge.trend is not None and nudge.trend.latest_ema_kg is not None:
+        lines.append(
+            f"- Weight (EMA): {nudge.trend.latest_ema_kg:.1f} kg "
+            f"as of {nudge.trend.latest_day}"
+        )
+    else:
+        lines.append("- Weight (EMA): no weigh-ins logged yet.")
+    if nudge.rate is not None and nudge.rate.kg_per_week is not None:
+        lines.append(
+            f"- Rate: {nudge.rate.kg_per_week:+.2f} kg/wk "
+            f"({nudge.rate.pct_bw_per_week:+.2f}%/wk) — {nudge.rate.verdict}"
+        )
+    if nudge.projection is not None:
+        eta = f" (ETA {nudge.projection.eta_date})" if nudge.projection.eta_date else ""
+        lines.append(f"- Projection: {nudge.projection.status}{eta}")
+
+    lines += ["", _render_recent(nudge.recent_week), "", "## Flags"]
+    if nudge.flags:
+        labels = {1: "info", 2: "watch", 3: "act"}
+        lines += [
+            f"- [{labels.get(f.severity, 'info')}] {f.message}" for f in nudge.flags
+        ]
+    else:
+        lines.append("- No flags — keep going.")
+    return "\n".join(lines) + "\n"
+
+
+def render_rollups(summary: HistorySummary) -> str:
+    """Render a :class:`HistorySummary` as a compact markdown table."""
+    header = (
+        "# Weekly history\n\n"
+        "| Week start | Wt(EMA Δ) | kcal/d | prot/d | workouts(min) | "
+        "sleep | steps | sore/stress |\n"
+        "|---|---|---|---|---|---|---|---|"
+    )
+    rows = [_rollup_row(w) for w in summary.weeks]
+    return "\n".join([header, *rows]) + "\n"
+
+
+def write_today(nudge: DailyNudge, path: Path | None = None) -> Path:
+    """Render and overwrite ``data/today.md`` (the only write this module does)."""
+    target = path or DEFAULT_TODAY_PATH
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(render_nudge(nudge), encoding="utf-8")
+    except OSError as exc:
+        raise ReportError(f"cannot write {target}: {exc}") from exc
+    return target
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint: ``rollup`` / ``nudge`` / ``today``."""
+    parser = argparse.ArgumentParser(
+        prog="report", description="Trainer weekly rollups + daily nudge."
+    )
+    parser.add_argument("--log", default=None, help="event log (default log.jsonl)")
+    parser.add_argument("--profile", default=None, help="default data/profile.md")
+    parser.add_argument("--goals", default=None, help="default data/goals.md")
+    parser.add_argument("--json", action="store_true", help="emit JSON")
+    parser.add_argument("--span-days", type=int, default=DEFAULT_SPAN_DAYS)
+    parser.add_argument("--as-of", default=None, help="YYYY-MM-DD (default: today)")
+
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_rollup = sub.add_parser("rollup", help="weekly history summary")
+    p_rollup.add_argument("--weeks", type=int, default=DEFAULT_ROLLUP_WEEKS)
+    p_rollup.set_defaults(func=_cmd_rollup)
+
+    p_nudge = sub.add_parser("nudge", help="daily 'what now?' nudge")
+    p_nudge.add_argument("--write", action="store_true", help="overwrite data/today.md")
+    p_nudge.add_argument("--out", default=None, help="output path for --write")
+    p_nudge.set_defaults(func=_cmd_nudge)
+
+    p_today = sub.add_parser("today", help="alias for nudge --write")
+    p_today.add_argument("--out", default=None)
+    p_today.set_defaults(func=_cmd_today)
+
+    args = parser.parse_args(argv)
+    try:
+        return cast(int, args.func(args))
+    except (ReportError, MetricsInputError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+# ---------------------------------------------------------------------------
+# Internals — per-type aggregation
+# ---------------------------------------------------------------------------
+
+
+def _weight_summary(
+    events: Sequence[Event], start: date, end: date, trend: WeightTrend | None
+) -> WeightSummary:
+    daily: dict[date, list[float]] = defaultdict(list)
+    for ev in events:
+        daily[_event_day(ev)].append(float(ev["kg"]))  # type: ignore[typeddict-item]
+    day_means = [sum(v) / len(v) for v in daily.values()]
+    avg_kg = _mean(day_means)
+
+    start_ema = end_ema = delta = None
+    if trend is not None and trend.points:
+        in_week = [p for p in trend.points if start <= p.day <= end]
+        if in_week:
+            start_ema = in_week[0].ema_kg
+            end_ema = in_week[-1].ema_kg
+            delta = end_ema - start_ema
+    return WeightSummary(
+        logged_days=len(daily),
+        avg_kg=avg_kg,
+        start_ema_kg=start_ema,
+        end_ema_kg=end_ema,
+        ema_delta_kg=delta,
+    )
+
+
+def _meal_summary(events: Sequence[Event]) -> MealSummary:
+    days = {_event_day(ev) for ev in events}
+    total_kcal = sum(float(ev["kcal"]) for ev in events)  # type: ignore[typeddict-item]
+    total_protein = sum(float(ev["protein_g"]) for ev in events)  # type: ignore[typeddict-item]
+    n_days = len(days)
+    return MealSummary(
+        logged_days=n_days,
+        total_kcal=total_kcal,
+        total_protein_g=total_protein,
+        avg_kcal_per_logged_day=total_kcal / n_days if n_days else None,
+        avg_protein_per_logged_day=total_protein / n_days if n_days else None,
+        meal_count=len(events),
+    )
+
+
+def _workout_summary(events: Sequence[Event]) -> WorkoutSummary:
+    counts: dict[str, int] = defaultdict(int)
+    minutes: dict[str, float] = defaultdict(float)
+    total_min = 0.0
+    for ev in events:
+        kind = str(ev["kind"])  # type: ignore[typeddict-item]
+        dur = float(ev["duration_min"])  # type: ignore[typeddict-item]
+        counts[kind] += 1
+        minutes[kind] += dur
+        total_min += dur
+    by_kind = tuple(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    minutes_by_kind = tuple(sorted(minutes.items(), key=lambda kv: (-kv[1], kv[0])))
+    return WorkoutSummary(
+        count=len(events),
+        total_minutes=total_min,
+        by_kind=by_kind,
+        minutes_by_kind=minutes_by_kind,
+    )
+
+
+def _sleep_summary(events: Sequence[Event]) -> SleepSummary:
+    hours = [float(ev["hours"]) for ev in events]  # type: ignore[typeddict-item]
+    quality = [float(ev["quality"]) for ev in events]  # type: ignore[typeddict-item]
+    return SleepSummary(
+        logged_nights=len(events),
+        avg_hours=_mean(hours),
+        avg_quality=_mean(quality),
+    )
+
+
+def _steps_summary(events: Sequence[Event]) -> StepsSummary:
+    counts = [int(ev["count"]) for ev in events]  # type: ignore[typeddict-item]
+    return StepsSummary(
+        logged_days=len(events),
+        avg_steps=_mean([float(c) for c in counts]),
+        total_steps=sum(counts),
+    )
+
+
+def _recovery_summary(events: Sequence[Event]) -> RecoverySummary:
+    soreness = [float(ev["soreness"]) for ev in events]  # type: ignore[typeddict-item]
+    stress = [float(ev["stress"]) for ev in events]  # type: ignore[typeddict-item]
+    return RecoverySummary(
+        logged_days=len(events),
+        avg_soreness=_mean(soreness),
+        avg_stress=_mean(stress),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Internals — nudge derivation
+# ---------------------------------------------------------------------------
+
+
+def _derive_flags(
+    *,
+    macros: MacroTargets | None,
+    rate: RateCheck | None,
+    projection: Projection | None,
+    recent: WeeklyRollup | None,
+) -> tuple[NudgeFlag, ...]:
+    flags: list[NudgeFlag] = []
+    if rate is not None:
+        if rate.verdict == "too_fast_loss":
+            flags.append(NudgeFlag("rate_too_fast", 3, rate.message))
+        elif rate.verdict == "fast_gain":
+            flags.append(NudgeFlag("rate_fast_gain", 2, rate.message))
+    if projection is not None and projection.status == "wrong_direction":
+        flags.append(NudgeFlag("wrong_direction", 3, projection.message))
+
+    if recent is not None:
+        meals = recent.meals
+        if (
+            macros is not None
+            and meals.avg_protein_per_logged_day is not None
+            and meals.avg_protein_per_logged_day < macros.protein_g * _PROTEIN_LOW_FRAC
+        ):
+            flags.append(
+                NudgeFlag(
+                    "protein_low",
+                    2,
+                    f"Protein averaging {meals.avg_protein_per_logged_day:.0f} g/day, "
+                    f"below the {macros.protein_g:.0f} g target (nutrition.md §5).",
+                )
+            )
+        if not recent.partial and meals.logged_days <= _LOW_MEAL_DAYS:
+            flags.append(
+                NudgeFlag(
+                    "low_meal_logging",
+                    1,
+                    "Few meals logged this week — log intake so targets can adapt.",
+                )
+            )
+        if recent.weight.logged_days == 0:
+            flags.append(
+                NudgeFlag(
+                    "no_weigh_in",
+                    2,
+                    "No weigh-ins this week — can't track a trend without them.",
+                )
+            )
+        avg_hours = recent.sleep.avg_hours
+        if avg_hours is not None and avg_hours < _SLEEP_LOW_HOURS:
+            flags.append(
+                NudgeFlag(
+                    "sleep_low",
+                    1,
+                    f"Sleep averaging {recent.sleep.avg_hours:.1f} h — aim for 7-9 h "
+                    f"(recovery.md).",
+                )
+            )
+        if (
+            recent.recovery.avg_soreness is not None
+            and recent.recovery.avg_soreness >= _HIGH_SORENESS
+        ):
+            flags.append(
+                NudgeFlag(
+                    "high_soreness",
+                    2,
+                    "Soreness is high — consider a lighter session or rest day.",
+                )
+            )
+    return tuple(sorted(flags, key=lambda f: (-f.severity, f.code)))
+
+
+def _headline(
+    *,
+    flags: tuple[NudgeFlag, ...],
+    projection: Projection | None,
+    macros: MacroTargets | None,
+    missing: Sequence[str],
+) -> str:
+    if flags:
+        return flags[0].message
+    if projection is not None and projection.status == "on_track":
+        return projection.message
+    if "profile" in missing or "goals.target_kg" in missing:
+        return f"Let's finish setup: I still need {_join(missing)}."
+    return "On track — keep logging weight, meals and training."
+
+
+# ---------------------------------------------------------------------------
+# Internals — rendering helpers
+# ---------------------------------------------------------------------------
+
+
+def _render_recent(week: WeeklyRollup | None) -> str:
+    if week is None:
+        return "## Recent week\n- No data yet."
+    tag = ", partial" if week.partial else ""
+    header = f"## Recent week ({week.week_start}..{week.week_end}{tag})"
+    logged = (
+        f"- Logged: weight {week.weight.logged_days}d · "
+        f"meals {week.meals.logged_days}d · "
+        f"workouts {week.workouts.count} ({week.workouts.total_minutes:.0f} min) · "
+        f"sleep {week.sleep.logged_nights}n"
+    )
+    avg = (
+        f"- Avg: {_fmt(week.meals.avg_kcal_per_logged_day, '0')} kcal/"
+        f"{_fmt(week.meals.avg_protein_per_logged_day, '0')} g protein · "
+        f"sleep {_fmt(week.sleep.avg_hours, '1')} h · "
+        f"steps {_fmt(week.steps.avg_steps, '0')}"
+    )
+    return "\n".join([header, logged, avg])
+
+
+def _rollup_row(w: WeeklyRollup) -> str:
+    delta = w.weight.ema_delta_kg
+    wt = _fmt(delta, "+.1f") if delta is not None else "—"
+    return (
+        f"| {w.week_start}{'*' if w.partial else ''} | {wt} | "
+        f"{_fmt(w.meals.avg_kcal_per_logged_day, '0')} | "
+        f"{_fmt(w.meals.avg_protein_per_logged_day, '0')} | "
+        f"{w.workouts.count}({w.workouts.total_minutes:.0f}) | "
+        f"{_fmt(w.sleep.avg_hours, '1')} | {_fmt(w.steps.avg_steps, '0')} | "
+        f"{_fmt(w.recovery.avg_soreness, '1')}/{_fmt(w.recovery.avg_stress, '1')} |"
+    )
+
+
+def _fmt(value: float | None, spec: str) -> str:
+    return format(value, spec) if value is not None else "—"
+
+
+def _join(items: Sequence[str]) -> str:
+    return ", ".join(items) if items else "more data"
+
+
+# ---------------------------------------------------------------------------
+# Internals — CLI helpers
+# ---------------------------------------------------------------------------
+
+
+def _cmd_rollup(args: argparse.Namespace) -> int:
+    summary = weekly_rollups(
+        _opt_path(args.log),
+        weeks=args.weeks,
+        today=_opt_date(args.as_of),
+        span_days=args.span_days,
+    )
+    if args.json:
+        print(json.dumps(asdict(summary), default=str, ensure_ascii=False))
+    else:
+        print(render_rollups(summary))
+    return 0
+
+
+def _cmd_nudge(args: argparse.Namespace) -> int:
+    nudge = load_and_build_nudge(
+        log_path=_opt_path(args.log),
+        profile_path=_opt_path(args.profile),
+        goals_path=_opt_path(args.goals),
+        today=_opt_date(args.as_of),
+        span_days=args.span_days,
+    )
+    if args.write:
+        path = write_today(nudge, _opt_path(args.out))
+        print(f"wrote {path}")
+    elif args.json:
+        print(json.dumps(asdict(nudge), default=str, ensure_ascii=False))
+    else:
+        print(render_nudge(nudge))
+    return 0
+
+
+def _cmd_today(args: argparse.Namespace) -> int:
+    args.write = True
+    args.json = False
+    return _cmd_nudge(args)
+
+
+def _opt_path(value: str | None) -> Path | None:
+    return Path(value) if value else None
+
+
+def _opt_date(value: str | None) -> date | None:
+    return date.fromisoformat(value) if value else None
+
+
+# ---------------------------------------------------------------------------
+# Internals — misc
+# ---------------------------------------------------------------------------
+
+
+def _event_day(event: Event) -> date:
+    return date.fromisoformat(event["ts"][:10])
+
+
+def _week_start(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
+def _mean(values: Sequence[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

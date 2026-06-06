@@ -1,0 +1,465 @@
+"""Real tests for tools/report.py — rollup math + nudge composition/rendering.
+
+Hand-computed fixtures, no mocks. Events are written through the real
+tools.log append path and read back; determinism comes from the ``today=`` /
+``--as-of`` parameter, not from patching the clock.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+
+from tools.log import append_event
+from tools.metrics import Goals, Profile, TrendPoint, WeightTrend
+from tools.report import (
+    DailyNudge,
+    build_nudge,
+    load_and_build_nudge,
+    main,
+    render_nudge,
+    render_rollups,
+    summarize_week,
+    weekly_rollups,
+    write_today,
+)
+from tools.schema import Event, new_event
+
+WEEK_START = date(2026, 6, 1)  # Monday, ISO week 23
+TODAY = date(2026, 6, 30)  # Tuesday, well after WEEK_START
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _ev(etype: str, day: date, **fields: object) -> Event:
+    return new_event(etype, ts=f"{day.isoformat()}T08:00:00", **fields)  # type: ignore[arg-type]
+
+
+def _write_log(tmp_path: Path, events: list[Event]) -> Path:
+    path = tmp_path / "log.jsonl"
+    for event in events:
+        append_event(event, path=path)
+    return path
+
+
+def _trend(points: list[tuple[date, float]]) -> WeightTrend:
+    tps = tuple(TrendPoint(day=d, raw_kg=kg, ema_kg=kg) for d, kg in points)
+    return WeightTrend(
+        points=tps,
+        span_days=10,
+        alpha=2 / 11,
+        latest_ema_kg=tps[-1].ema_kg if tps else None,
+        latest_day=tps[-1].day if tps else None,
+    )
+
+
+def _full_profile() -> Profile:
+    return Profile(
+        weight_kg=80.0, height_cm=180.0, age=30.0, sex="male", activity="moderate"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rollup math
+# ---------------------------------------------------------------------------
+
+
+def test_summarize_week_meals_totals_and_avgs() -> None:
+    events = [
+        _ev("meal", WEEK_START, kcal=600.0, protein_g=40.0, notes=""),
+        _ev("meal", WEEK_START, kcal=500.0, protein_g=30.0, notes=""),
+        _ev(
+            "meal", WEEK_START + timedelta(days=1), kcal=700.0, protein_g=50.0, notes=""
+        ),
+    ]
+    rollup = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    m = rollup.meals
+    assert m.total_kcal == 1800.0
+    assert m.meal_count == 3
+    assert m.logged_days == 2
+    assert m.avg_kcal_per_logged_day == 900.0
+
+
+def test_summarize_week_protein_avg_per_logged_day() -> None:
+    events = [
+        _ev("meal", WEEK_START, kcal=600.0, protein_g=40.0, notes=""),
+        _ev("meal", WEEK_START, kcal=500.0, protein_g=30.0, notes=""),
+        _ev(
+            "meal", WEEK_START + timedelta(days=1), kcal=700.0, protein_g=50.0, notes=""
+        ),
+    ]
+    m = summarize_week(events, week_start=WEEK_START, today=TODAY).meals
+    # divisor is logged_days (2), not 7: (40+30+50)/2 == 60
+    assert m.avg_protein_per_logged_day == 60.0
+
+
+def test_summarize_week_workouts_by_kind() -> None:
+    events = [
+        _ev("workout", WEEK_START, kind="strength", duration_min=30.0, notes=""),
+        _ev(
+            "workout",
+            WEEK_START + timedelta(days=2),
+            kind="strength",
+            duration_min=40.0,
+            notes="",
+        ),
+        _ev(
+            "workout",
+            WEEK_START + timedelta(days=3),
+            kind="run",
+            duration_min=25.0,
+            notes="",
+        ),
+    ]
+    w = summarize_week(events, week_start=WEEK_START, today=TODAY).workouts
+    assert w.count == 3
+    assert w.total_minutes == 95.0
+    assert w.by_kind == (("strength", 2), ("run", 1))
+    assert w.minutes_by_kind == (("strength", 70.0), ("run", 25.0))
+
+
+def test_summarize_week_sleep_steps_recovery_averages() -> None:
+    events = [
+        _ev("sleep", WEEK_START, hours=8.0, quality=4),
+        _ev("sleep", WEEK_START + timedelta(days=1), hours=6.0, quality=2),
+        _ev("steps", WEEK_START, count=10000),
+        _ev("steps", WEEK_START + timedelta(days=1), count=8000),
+        _ev("recovery", WEEK_START, soreness=4, stress=3, notes=""),
+        _ev("recovery", WEEK_START + timedelta(days=1), soreness=2, stress=1, notes=""),
+    ]
+    r = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert r.sleep.avg_hours == 7.0
+    assert r.sleep.avg_quality == 3.0
+    assert r.steps.avg_steps == 9000.0
+    assert r.steps.total_steps == 18000
+    assert r.recovery.avg_soreness == 3.0
+    assert r.recovery.avg_stress == 2.0
+
+
+def test_summarize_week_weight_uses_trend_ema() -> None:
+    events = [
+        _ev("weight", WEEK_START, kg=80.0),
+        _ev("weight", WEEK_START, kg=82.0),  # same-day -> averaged to 81
+        _ev("weight", WEEK_START + timedelta(days=6), kg=79.0),
+    ]
+    trend = _trend(
+        [
+            (WEEK_START - timedelta(days=1), 81.0),  # outside the week, ignored
+            (WEEK_START, 81.0),
+            (WEEK_START + timedelta(days=6), 79.0),
+        ]
+    )
+    ws = summarize_week(events, week_start=WEEK_START, today=TODAY, trend=trend).weight
+    assert ws.logged_days == 2
+    assert ws.avg_kg == 80.0  # mean of daily means (81, 79)
+    assert ws.start_ema_kg == 81.0
+    assert ws.end_ema_kg == 79.0
+    assert ws.ema_delta_kg == -2.0
+
+
+def test_summarize_week_empty_returns_none_not_zero() -> None:
+    rollup = summarize_week([], week_start=WEEK_START, today=TODAY)
+    assert rollup.days_with_any_event == 0
+    assert rollup.meals.logged_days == 0
+    assert rollup.meals.total_kcal == 0.0
+    assert rollup.meals.avg_kcal_per_logged_day is None
+    assert rollup.weight.avg_kg is None
+    assert rollup.sleep.avg_hours is None
+
+
+def test_week_boundaries_iso_monday_sunday() -> None:
+    sunday = WEEK_START + timedelta(days=6)
+    next_monday = WEEK_START + timedelta(days=7)
+    events = [
+        _ev("steps", sunday, count=5000),
+        _ev("steps", next_monday, count=6000),
+    ]
+    this_week = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert this_week.week_start.weekday() == 0
+    assert this_week.steps.logged_days == 1  # only the Sunday entry
+    assert this_week.iso_week == 23
+
+
+def test_week_boundary_year_change() -> None:
+    # 2025-12-29 is Monday of ISO week 1 of iso-year 2026.
+    iso_week1_monday = date(2025, 12, 29)
+    assert iso_week1_monday.isocalendar().week == 1
+    rollup = summarize_week(
+        [_ev("steps", date(2025, 12, 31), count=3000)],
+        week_start=iso_week1_monday,
+        today=TODAY,
+    )
+    assert rollup.iso_year == 2026
+    assert rollup.iso_week == 1
+    assert rollup.steps.logged_days == 1
+
+
+def test_weekly_rollups_fills_empty_weeks_contiguously(tmp_path: Path) -> None:
+    as_of = TODAY
+    last_start = as_of - timedelta(days=as_of.weekday())
+    first_start = last_start - timedelta(weeks=3)
+    events = [
+        _ev("steps", first_start, count=1000),
+        _ev("steps", last_start, count=2000),
+    ]
+    path = _write_log(tmp_path, events)
+    summary = weekly_rollups(path, weeks=4, today=as_of)
+    assert len(summary.weeks) == 4
+    assert summary.weeks[0].days_with_any_event == 1
+    assert summary.weeks[1].days_with_any_event == 0
+    assert summary.weeks[2].days_with_any_event == 0
+    assert summary.weeks[3].days_with_any_event == 1
+    # contiguous mondays
+    starts = [w.week_start for w in summary.weeks]
+    assert starts == [first_start + timedelta(weeks=i) for i in range(4)]
+
+
+def test_weekly_rollups_partial_flag(tmp_path: Path) -> None:
+    as_of = TODAY
+    path = _write_log(tmp_path, [_ev("steps", as_of, count=1000)])
+    summary = weekly_rollups(path, weeks=2, today=as_of)
+    assert summary.weeks[0].partial is False
+    assert summary.weeks[-1].partial is True
+
+
+# ---------------------------------------------------------------------------
+# Nudge composition / rendering
+# ---------------------------------------------------------------------------
+
+
+def test_build_nudge_full() -> None:
+    recent = summarize_week(
+        [_ev("meal", TODAY, kcal=2000.0, protein_g=160.0, notes="")],
+        week_start=TODAY - timedelta(days=TODAY.weekday()),
+        today=TODAY,
+    )
+    trend = _trend([(TODAY - timedelta(days=14), 82.0), (TODAY, 80.0)])
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=recent,
+        trend=trend,
+        today=TODAY,
+    )
+    assert nudge.bmr_tdee is not None
+    assert nudge.macros is not None
+    assert nudge.trend is not None
+    assert nudge.rate is not None
+    assert nudge.degraded is False
+    assert nudge.headline
+
+
+def test_build_nudge_protein_low_flag() -> None:
+    week_start = TODAY - timedelta(days=TODAY.weekday())
+    recent = summarize_week(
+        [_ev("meal", week_start, kcal=2000.0, protein_g=50.0, notes="")],
+        week_start=week_start,
+        today=TODAY,
+    )
+    nudge = build_nudge(
+        profile=_full_profile(),  # protein target 2.0 * 80 = 160 g
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=recent,
+        trend=None,
+        today=TODAY,
+    )
+    codes = {f.code for f in nudge.flags}
+    assert "protein_low" in codes
+    flag = next(f for f in nudge.flags if f.code == "protein_low")
+    assert flag.severity == 2
+
+
+def test_build_nudge_rate_too_fast_drives_headline() -> None:
+    # ~2 kg loss/week: 84 -> 80 over 14 days on an EMA grid.
+    start = TODAY - timedelta(days=14)
+    points = [
+        (start + timedelta(days=i), 84.0 - (4.0 * i / 14)) for i in range(15)
+    ]
+    trend = _trend(points)
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=None,
+        trend=trend,
+        today=TODAY,
+    )
+    assert nudge.rate is not None
+    assert nudge.rate.verdict == "too_fast_loss"
+    top = nudge.flags[0]
+    assert top.code == "rate_too_fast"
+    assert top.severity == 3
+    assert nudge.headline == top.message
+
+
+def test_build_nudge_no_goals_degrades() -> None:
+    trend = _trend([(TODAY - timedelta(days=14), 82.0), (TODAY, 80.0)])
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=None,
+        recent=None,
+        trend=trend,
+        today=TODAY,
+    )
+    assert nudge.projection is None
+    assert "goals.target_kg" in nudge.missing
+    assert nudge.degraded is True
+    assert nudge.headline
+
+
+def test_build_nudge_no_weigh_in_flag() -> None:
+    week_start = TODAY - timedelta(days=TODAY.weekday())
+    recent = summarize_week(
+        [_ev("meal", week_start, kcal=2000.0, protein_g=160.0, notes="")],
+        week_start=week_start,
+        today=TODAY,
+    )
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=recent,
+        trend=None,
+        today=TODAY,
+    )
+    assert "no_weigh_in" in {f.code for f in nudge.flags}
+    assert "log:weight" in nudge.missing
+
+
+def test_flags_sorted_severity_then_code() -> None:
+    week_start = TODAY - timedelta(days=TODAY.weekday())
+    # low protein (sev2 protein_low), no weigh-in (sev2), low sleep (sev1)
+    recent = summarize_week(
+        [
+            _ev("meal", week_start, kcal=1500.0, protein_g=40.0, notes=""),
+            _ev("sleep", week_start, hours=5.0, quality=2),
+        ],
+        week_start=week_start,
+        today=TODAY,
+    )
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=recent,
+        trend=None,
+        today=TODAY,
+    )
+    severities = [f.severity for f in nudge.flags]
+    assert severities == sorted(severities, reverse=True)
+    # within same severity, code ascending
+    sev2 = [f.code for f in nudge.flags if f.severity == 2]
+    assert sev2 == sorted(sev2)
+
+
+def test_render_nudge_well_formed_when_degraded() -> None:
+    nudge = build_nudge(
+        profile=None, goals=None, recent=None, trend=None, today=TODAY
+    )
+    text = render_nudge(nudge)
+    for header in ("# Today", "## Targets", "## Trend & rate", "## Flags"):
+        assert header in text
+    assert "None" not in text
+
+
+def test_render_nudge_contains_targets() -> None:
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=None,
+        trend=None,
+        today=TODAY,
+    )
+    assert nudge.macros is not None
+    text = render_nudge(nudge)
+    assert f"{nudge.macros.protein_g:.0f} g" in text
+    assert f"{nudge.macros.kcal:.0f} kcal" in text
+
+
+def test_render_rollups_table(tmp_path: Path) -> None:
+    path = _write_log(tmp_path, [_ev("steps", TODAY, count=5000)])
+    summary = weekly_rollups(path, weeks=2, today=TODAY)
+    text = render_rollups(summary)
+    assert "| Week start |" in text
+    for week in summary.weeks:
+        assert str(week.week_start) in text
+
+
+def test_write_today_overwrites(tmp_path: Path) -> None:
+    out = tmp_path / "today.md"
+    n1 = build_nudge(
+        profile=None, goals=None, recent=None, trend=None, today=date(2026, 6, 1)
+    )
+    n2 = build_nudge(
+        profile=None, goals=None, recent=None, trend=None, today=date(2026, 6, 2)
+    )
+    write_today(n1, out)
+    returned = write_today(n2, out)
+    assert returned == out
+    content = out.read_text(encoding="utf-8")
+    assert content == render_nudge(n2)
+    assert "2026-06-01" not in content
+
+
+def test_load_and_build_nudge_missing_profile(tmp_path: Path) -> None:
+    path = _write_log(tmp_path, [_ev("weight", TODAY, kg=80.0)])
+    nudge = load_and_build_nudge(
+        log_path=path,
+        profile_path=tmp_path / "nope.md",
+        goals_path=tmp_path / "nope2.md",
+        today=TODAY,
+    )
+    assert isinstance(nudge, DailyNudge)
+    assert "profile" in nudge.missing
+    assert nudge.degraded is True
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def test_cli_nudge_json_as_of(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _write_log(tmp_path, [_ev("weight", TODAY, kg=80.0)])
+    rc = main(
+        [
+            "--log", str(path),
+            "--profile", str(tmp_path / "nope.md"),
+            "--goals", str(tmp_path / "nope2.md"),
+            "--json",
+            "--as-of", "2026-06-30",
+            "nudge",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["as_of"] == "2026-06-30"
+
+
+def test_cli_rollup_text(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_log(tmp_path, [_ev("steps", TODAY, count=5000)])
+    rc = main(["--log", str(path), "--as-of", "2026-06-30", "rollup", "--weeks", "2"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Week start" in out
+
+
+def test_cli_nudge_write(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write_log(tmp_path, [_ev("weight", TODAY, kg=80.0)])
+    out = tmp_path / "today.md"
+    rc = main(
+        [
+            "--log", str(path),
+            "--profile", str(tmp_path / "nope.md"),
+            "--goals", str(tmp_path / "nope2.md"),
+            "--as-of", "2026-06-30",
+            "nudge", "--write", "--out", str(out),
+        ]
+    )
+    assert rc == 0
+    assert out.exists()
+    assert "# Today — 2026-06-30" in out.read_text(encoding="utf-8")

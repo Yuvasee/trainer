@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.pyright/
+*.egg-info/
+.venv/
+venv/
+
+# OS
+.DS_Store
+
+# Note: data/ is intentionally tracked (durable user state lives there).

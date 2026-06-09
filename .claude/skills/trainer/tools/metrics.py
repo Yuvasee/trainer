@@ -140,6 +140,7 @@ class Profile:
 class Goals:
     target_kg: float | None
     strategy: Strategy
+    protein_g: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -165,18 +166,28 @@ def compute_bmr_tdee(
 
 
 def compute_macros(
-    *, weight_kg: float, tdee: float, bmr: float, strategy: Strategy
+    *,
+    weight_kg: float,
+    tdee: float,
+    bmr: float,
+    strategy: Strategy,
+    protein_g_override: float | None = None,
 ) -> MacroTargets:
     """Goal calorie + macro targets (nutrition.md §3, §5, §6, §10).
 
-    Calories never drop below BMR (§3 floor). Protein 2.0 g/kg, fat 0.8 g/kg,
-    carbs take the remaining kcal (clamped at 0).
+    Calories never drop below BMR (§3 floor). Protein defaults to 2.0 g/kg, fat
+    0.8 g/kg, carbs take the remaining kcal (clamped at 0). When
+    ``protein_g_override`` is given it is used as the absolute daily protein
+    target instead of the per-kg default, and carbs recompute from the leftover
+    kcal as usual.
     """
     raw_kcal = tdee * _STRATEGY_TDEE_MULT[strategy]
     bmr_floored = raw_kcal < bmr
     kcal = bmr if bmr_floored else raw_kcal
 
-    protein_g = 2.0 * weight_kg
+    protein_g = (
+        protein_g_override if protein_g_override is not None else 2.0 * weight_kg
+    )
     fat_g = 0.8 * weight_kg
     carbs_g = max(0.0, (kcal - protein_g * 4 - fat_g * 9) / 4)
     return MacroTargets(
@@ -353,15 +364,32 @@ def load_profile(path: Path | None = None) -> Profile:
     )
 
 
+def latest_logged_weight(log_path: Path | None = None) -> float | None:
+    """Return the kg of the most recent WEIGHT event, or None if there are none.
+
+    Used as the "current weight" source for BMR/TDEE and the protein default in
+    preference to the (often stale) profile weight. A missing or empty log
+    yields None so what-ifs against empty data still fall back cleanly.
+    """
+    events = read_events(path=log_path, types="weight")
+    if not events:
+        return None
+    # read_events returns events sorted by ts ascending, so the last weight
+    # event is the most recent one.
+    return float(cast(WeightEvent, events[-1])["kg"])
+
+
 def load_goals(path: Path | None = None) -> Goals:
     """Read and validate the goals (``~/.trainer/goals.md``) into a Goals."""
     fields = parse_kv_markdown(_read_text(path or goals_path()))
     raw_target = fields.get("target weight")
+    raw_protein = fields.get("protein target")
     return Goals(
         target_kg=_to_float(raw_target, "target weight") if raw_target else None,
         strategy=cast(
             Strategy, _to_enum(fields.get("strategy"), _STRATEGY_ALIASES, "strategy")
         ),
+        protein_g=_to_float(raw_protein, "protein target") if raw_protein else None,
     )
 
 
@@ -388,6 +416,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--activity", default=None)
     parser.add_argument("--target", type=float, default=None)
     parser.add_argument("--strategy", default=None)
+    parser.add_argument(
+        "--protein",
+        type=float,
+        default=None,
+        help="absolute daily protein target in g (overrides goals/default)",
+    )
     parser.add_argument("--span-days", type=int, default=DEFAULT_SPAN_DAYS)
     parser.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS)
 
@@ -630,11 +664,19 @@ def _resolve_profile(args: argparse.Namespace) -> Profile:
 
 
 def _resolve_goals(args: argparse.Namespace) -> Goals:
-    """Merge CLI overrides over ``goals.md``; strategy is required, target optional."""
+    """Merge CLI overrides over ``goals.md``; strategy is required, target optional.
+
+    Protein target precedence: ``--protein`` flag > goals.md value > unset
+    (None, meaning ``compute_macros`` uses its per-kg default).
+    """
     fields = _read_state_fields(_opt_path(args.goals) or goals_path())
     raw_target = fields.get("target weight")
     file_target = (
         _to_float(raw_target, "target weight") if raw_target else None
+    )
+    raw_protein = fields.get("protein target")
+    file_protein = (
+        _to_float(raw_protein, "protein target") if raw_protein else None
     )
     return Goals(
         target_kg=args.target if args.target is not None else file_target,
@@ -644,6 +686,7 @@ def _resolve_goals(args: argparse.Namespace) -> Goals:
                 args.strategy, fields.get("strategy"), _STRATEGY_ALIASES, "strategy"
             ),
         ),
+        protein_g=args.protein if args.protein is not None else file_protein,
     )
 
 
@@ -670,6 +713,20 @@ def _enum_or(
     return _to_enum(cli if cli is not None else raw, mapping, field)
 
 
+def _resolve_current_weight(args: argparse.Namespace, profile: Profile) -> float:
+    """Pick the weight used for BMR/TDEE and the protein default.
+
+    Precedence: explicit ``--weight`` > latest logged WEIGHT event > the
+    profile's (possibly stale) weight. ``--weight`` is already folded into
+    ``profile.weight_kg`` by ``_resolve_profile``, so it wins automatically; the
+    logged weight is only consulted when no flag was supplied.
+    """
+    if args.weight is not None:
+        return args.weight
+    logged = latest_logged_weight(_opt_path(args.log))
+    return logged if logged is not None else profile.weight_kg
+
+
 def _read_weight_events(args: argparse.Namespace) -> list[WeightEvent]:
     events = read_events(path=_opt_path(args.log), types="weight")
     return [cast(WeightEvent, ev) for ev in events]
@@ -690,15 +747,20 @@ def _emit(args: argparse.Namespace, payload: dict[str, Any], text: str) -> int:
 def _cmd_targets(args: argparse.Namespace) -> int:
     profile = _resolve_profile(args)
     goals = _resolve_goals(args)
+    weight_kg = _resolve_current_weight(args, profile)
     bt = compute_bmr_tdee(
-        weight_kg=profile.weight_kg,
+        weight_kg=weight_kg,
         height_cm=profile.height_cm,
         age=profile.age,
         sex=profile.sex,
         activity=profile.activity,
     )
     macros = compute_macros(
-        weight_kg=profile.weight_kg, tdee=bt.tdee, bmr=bt.bmr, strategy=goals.strategy
+        weight_kg=weight_kg,
+        tdee=bt.tdee,
+        bmr=bt.bmr,
+        strategy=goals.strategy,
+        protein_g_override=goals.protein_g,
     )
     text = (
         f"BMR {bt.bmr:.0f} kcal/day   TDEE {bt.tdee:.0f} kcal/day "
@@ -752,15 +814,20 @@ def _cmd_projection(args: argparse.Namespace) -> int:
 def _cmd_report(args: argparse.Namespace) -> int:
     profile = _resolve_profile(args)
     goals = _resolve_goals(args)
+    weight_kg = _resolve_current_weight(args, profile)
     bt = compute_bmr_tdee(
-        weight_kg=profile.weight_kg,
+        weight_kg=weight_kg,
         height_cm=profile.height_cm,
         age=profile.age,
         sex=profile.sex,
         activity=profile.activity,
     )
     macros = compute_macros(
-        weight_kg=profile.weight_kg, tdee=bt.tdee, bmr=bt.bmr, strategy=goals.strategy
+        weight_kg=weight_kg,
+        tdee=bt.tdee,
+        bmr=bt.bmr,
+        strategy=goals.strategy,
+        protein_g_override=goals.protein_g,
     )
     trend = weight_trend(_read_weight_events(args), span_days=args.span_days)
     rate = rate_of_change(trend, window_days=args.window_days)

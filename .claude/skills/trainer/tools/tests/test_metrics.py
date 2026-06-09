@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tools.log import append_event
 from tools.metrics import (
     MetricsInputError,
     Profile,
@@ -15,6 +16,7 @@ from tools.metrics import (
     WeightTrend,
     compute_bmr_tdee,
     compute_macros,
+    latest_logged_weight,
     load_goals,
     load_profile,
     main,
@@ -100,6 +102,28 @@ def test_macros_carbs_clamped_at_zero() -> None:
     m = compute_macros(weight_kg=130, tdee=2000, bmr=1900, strategy="cut")
     # protein 1040 + fat 936 = 1976 > 1900 -> carbs clamp 0
     assert m.carbs_g == 0.0
+
+
+def test_macros_protein_override_replaces_default_and_recomputes_carbs() -> None:
+    # Default would be 2.0*80 = 160 g; override to 200 g shifts kcal into protein
+    # and away from carbs (fat unchanged at 0.8*80 = 64 g).
+    default = compute_macros(weight_kg=80, tdee=2759, bmr=1780, strategy="cut")
+    override = compute_macros(
+        weight_kg=80, tdee=2759, bmr=1780, strategy="cut", protein_g_override=200.0
+    )
+    assert default.protein_g == pytest.approx(160.0)
+    assert override.protein_g == pytest.approx(200.0)
+    assert override.fat_g == pytest.approx(64.0)
+    # kcal unchanged; carbs absorb the extra 40 g protein (160 kcal -> 40 g carbs)
+    assert override.kcal == pytest.approx(default.kcal)
+    assert override.carbs_g == pytest.approx(default.carbs_g - 40.0)
+
+
+def test_macros_protein_override_none_uses_per_kg_default() -> None:
+    m = compute_macros(
+        weight_kg=80, tdee=2759, bmr=1780, strategy="cut", protein_g_override=None
+    )
+    assert m.protein_g == pytest.approx(160.0)
 
 
 # ---------------------------------------------------------------------------
@@ -301,6 +325,42 @@ def test_load_goals_strategy_alias(tmp_path: Path) -> None:
     goals = load_goals(g)
     assert goals.target_kg == 75.0
     assert goals.strategy == "lean_bulk"
+    assert goals.protein_g is None  # absent line -> None (use default)
+
+
+def test_load_goals_protein_target_parsed(tmp_path: Path) -> None:
+    g = tmp_path / "goals.md"
+    g.write_text(
+        "- Strategy (cut / recomp / lean-bulk): cut\n"
+        "- Protein target (g/day): 160\n",
+        encoding="utf-8",
+    )
+    assert load_goals(g).protein_g == 160.0
+
+
+def test_load_goals_blank_protein_target_is_none(tmp_path: Path) -> None:
+    g = tmp_path / "goals.md"
+    g.write_text(
+        "- Strategy (cut / recomp / lean-bulk): cut\n- Protein target (g/day):\n",
+        encoding="utf-8",
+    )
+    assert load_goals(g).protein_g is None
+
+
+def test_latest_logged_weight_picks_most_recent_by_ts(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    # Written out of chronological order on purpose; latest ts wins.
+    append_event(_weight("2026-01-10", 98.0), log)
+    append_event(_weight("2026-01-05", 99.5), log)
+    append_event(_weight("2026-01-15", 97.2), log)
+    assert latest_logged_weight(log) == pytest.approx(97.2)
+
+
+def test_latest_logged_weight_none_on_empty_or_missing(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert latest_logged_weight(empty) is None
+    assert latest_logged_weight(tmp_path / "missing.jsonl") is None
 
 
 # ---------------------------------------------------------------------------
@@ -328,9 +388,15 @@ def _write_state(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 
 def test_cli_targets_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Empty log -> current weight falls back to the profile's 80 kg.
     profile, goals, _ = _write_state(tmp_path)
+    empty_log = tmp_path / "empty.jsonl"
+    empty_log.write_text("", encoding="utf-8")
     rc = main(
-        ["--profile", str(profile), "--goals", str(goals), "--json", "targets"]
+        [
+            "--profile", str(profile), "--goals", str(goals),
+            "--log", str(empty_log), "--json", "targets",
+        ]
     )
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
@@ -342,9 +408,12 @@ def test_cli_strategy_override(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     profile, goals, _ = _write_state(tmp_path)
+    empty_log = tmp_path / "empty.jsonl"
+    empty_log.write_text("", encoding="utf-8")
     rc = main(
         [
             "--profile", str(profile), "--goals", str(goals),
+            "--log", str(empty_log),
             "--strategy", "lean_bulk", "--json", "targets",
         ]
     )
@@ -437,3 +506,145 @@ def test_cli_bad_activity_returns_2(
     rc = main(["--profile", str(profile), "--goals", str(goals), "targets"])
     assert rc == 2
     assert "error" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# BUG 2 — configurable protein target (CLI)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_targets_protein_from_goals(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile, _, _ = _write_state(tmp_path)
+    goals = tmp_path / "goals2.md"
+    goals.write_text(
+        "- Strategy (cut / recomp / lean-bulk): cut\n"
+        "- Protein target (g/day): 160\n",
+        encoding="utf-8",
+    )
+    empty_log = tmp_path / "empty.jsonl"
+    empty_log.write_text("", encoding="utf-8")
+    rc = main(
+        [
+            "--profile", str(profile), "--goals", str(goals),
+            "--log", str(empty_log), "--json", "targets",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["macros"]["protein_g"] == pytest.approx(160.0)
+
+
+def test_cli_targets_blank_protein_uses_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # No protein line -> default 2.0 * profile weight (80) = 160 g.
+    profile, goals, _ = _write_state(tmp_path)
+    empty_log = tmp_path / "empty.jsonl"
+    empty_log.write_text("", encoding="utf-8")
+    rc = main(
+        [
+            "--profile", str(profile), "--goals", str(goals),
+            "--log", str(empty_log), "--json", "targets",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["macros"]["protein_g"] == pytest.approx(160.0)
+
+
+def test_cli_protein_flag_overrides_goals(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile, _, _ = _write_state(tmp_path)
+    goals = tmp_path / "goals2.md"
+    goals.write_text(
+        "- Strategy (cut / recomp / lean-bulk): cut\n"
+        "- Protein target (g/day): 160\n",
+        encoding="utf-8",
+    )
+    empty_log = tmp_path / "empty.jsonl"
+    empty_log.write_text("", encoding="utf-8")
+    rc = main(
+        [
+            "--profile", str(profile), "--goals", str(goals),
+            "--log", str(empty_log), "--protein", "150", "--json", "targets",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["macros"]["protein_g"] == pytest.approx(150.0)
+
+
+# ---------------------------------------------------------------------------
+# BUG 3 — TDEE uses latest logged weight, not the stale profile weight
+# ---------------------------------------------------------------------------
+
+
+def test_cli_targets_use_latest_logged_weight(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # profile says 99 kg, but a later weigh-in logs 98 kg -> BMR/TDEE use 98.
+    profile = tmp_path / "profile.md"
+    profile.write_text(
+        PROFILE_TEXT.replace("Current weight (kg): 80", "Current weight (kg): 99"),
+        encoding="utf-8",
+    )
+    goals = tmp_path / "goals.md"
+    goals.write_text("- Strategy (...): recomp\n", encoding="utf-8")
+    log = tmp_path / "log.jsonl"
+    append_event(_weight("2026-01-01", 99.0), log)
+    append_event(_weight("2026-02-01", 98.0), log)
+    rc = main(
+        [
+            "--profile", str(profile), "--goals", str(goals),
+            "--log", str(log), "--json", "targets",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    # Mifflin male: 10*98 + 6.25*180 - 5*30 + 5 = 1960; vs 1970 at 99 kg.
+    assert payload["bmr_tdee"]["bmr"] == pytest.approx(1960.0)
+    assert payload["bmr_tdee"]["tdee"] == pytest.approx(1960.0 * 1.55)
+
+
+def test_cli_weight_flag_beats_logged_weight(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile = tmp_path / "profile.md"
+    profile.write_text(
+        PROFILE_TEXT.replace("Current weight (kg): 80", "Current weight (kg): 99"),
+        encoding="utf-8",
+    )
+    goals = tmp_path / "goals.md"
+    goals.write_text("- Strategy (...): recomp\n", encoding="utf-8")
+    log = tmp_path / "log.jsonl"
+    append_event(_weight("2026-02-01", 98.0), log)
+    rc = main(
+        [
+            "--profile", str(profile), "--goals", str(goals),
+            "--log", str(log), "--weight", "80", "--json", "targets",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    # 10*80 + 6.25*180 - 5*30 + 5 = 1780
+    assert payload["bmr_tdee"]["bmr"] == pytest.approx(1780.0)
+
+
+def test_cli_no_weight_events_falls_back_to_profile(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile, goals, _ = _write_state(tmp_path)  # profile weight 80
+    empty_log = tmp_path / "empty.jsonl"
+    empty_log.write_text("", encoding="utf-8")
+    rc = main(
+        [
+            "--profile", str(profile), "--goals", str(goals),
+            "--log", str(empty_log), "--json", "targets",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["bmr_tdee"]["tdee"] == pytest.approx(2759.0)  # uses 80 kg

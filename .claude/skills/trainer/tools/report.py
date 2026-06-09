@@ -295,19 +295,24 @@ def build_nudge(
     bmr_tdee: BmrTdee | None = None
     macros: MacroTargets | None = None
     strategy = goals.strategy if goals is not None else "recomp"
+    protein_override = goals.protein_g if goals is not None else None
     if profile is not None:
+        # Prefer the latest logged weight (trend EMA's latest raw day) over the
+        # possibly-stale profile weight for BMR/TDEE and the protein default.
+        weight_kg = _current_weight(profile, trend)
         bmr_tdee = compute_bmr_tdee(
-            weight_kg=profile.weight_kg,
+            weight_kg=weight_kg,
             height_cm=profile.height_cm,
             age=profile.age,
             sex=profile.sex,
             activity=profile.activity,
         )
         macros = compute_macros(
-            weight_kg=profile.weight_kg,
+            weight_kg=weight_kg,
             tdee=bmr_tdee.tdee,
             bmr=bmr_tdee.bmr,
             strategy=strategy,
+            protein_g_override=protein_override,
         )
     elif "profile" not in missing_set:
         missing_set.append("profile")
@@ -608,8 +613,12 @@ def _steps_summary(events: Sequence[Event]) -> StepsSummary:
 
 
 def _recovery_summary(events: Sequence[Event]) -> RecoverySummary:
-    soreness = [float(ev["soreness"]) for ev in events]  # type: ignore[typeddict-item]
-    stress = [float(ev["stress"]) for ev in events]  # type: ignore[typeddict-item]
+    # soreness/stress are optional on recovery events (schema requires only one
+    # of soreness/stress/notes), so read them defensively and average only the
+    # values actually present. _mean([]) is None, so a metric no event carried
+    # stays None rather than crashing on a missing key.
+    soreness = [float(s) for ev in events if (s := ev.get("soreness")) is not None]
+    stress = [float(s) for ev in events if (s := ev.get("stress")) is not None]
     return RecoverySummary(
         logged_days=len(events),
         avg_soreness=_mean(soreness),
@@ -821,6 +830,21 @@ def _week_start(day: date) -> date:
 
 def _mean(values: Sequence[float]) -> float | None:
     return sum(values) / len(values) if values else None
+
+
+def _current_weight(profile: Profile, trend: WeightTrend | None) -> float:
+    """Resolve current weight: latest logged weigh-in, else the profile weight.
+
+    The trend lays weigh-ins on a daily grid, so the most recent point whose
+    ``raw_kg`` is set is the latest actual logged weight; gap days (raw_kg None)
+    are skipped. Falls back to the (possibly stale) profile weight when nothing
+    has been logged.
+    """
+    if trend is not None:
+        for point in reversed(trend.points):
+            if point.raw_kg is not None:
+                return point.raw_kg
+    return profile.weight_kg
 
 
 if __name__ == "__main__":

@@ -113,6 +113,13 @@ def iter_events(
     ``end`` (inclusive) bound the ``ts`` field; bare dates expand to the start
     and end of that day respectively. Blank lines are ignored; corrupt or
     schema-invalid lines are handled per ``on_error``.
+
+    Events are returned sorted by ``ts`` ascending (a stable sort, so entries
+    sharing a timestamp keep their file order). The log is append-only and
+    usually written in chronological order, but a back-logged entry (e.g. a
+    meal recorded the next morning) can land out of order on disk; sorting here
+    makes "oldest first" hold regardless. Because ordering needs the full set,
+    all matching lines are read before the first event is yielded.
     """
     target = resolve_log_path(path)
     if not target.exists():
@@ -120,6 +127,7 @@ def iter_events(
     type_filter = _normalize_types(types)
     lo = _to_datetime(start, end_of_day=False) if start is not None else None
     hi = _to_datetime(end, end_of_day=True) if end is not None else None
+    matched: list[Event] = []
     with target.open(encoding="utf-8") as fh:
         for lineno, raw in enumerate(fh, start=1):
             line = raw.strip()
@@ -135,7 +143,9 @@ def iter_events(
                 continue
             if hi is not None and ts > hi:
                 continue
-            yield event
+            matched.append(event)
+    matched.sort(key=lambda ev: datetime.fromisoformat(ev["ts"]))
+    yield from matched
 
 
 def resolve_log_path(path: Path | None = None) -> Path:

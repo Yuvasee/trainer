@@ -11,6 +11,7 @@
 ## Approach (set/confirmed with agent)
 - Strategy (cut / recomp / lean-bulk):
 - Target rate of change (kg/week):   <!-- safety-checked by metrics tool -->
+- Protein target (g/day):   <!-- optional; leave blank to use the 2.0 g/kg default -->
 - Priority (fat loss / strength / endurance / general health):
 
 ## Constraints & preferences

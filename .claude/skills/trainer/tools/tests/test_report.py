@@ -162,6 +162,55 @@ def test_summarize_week_weight_uses_trend_ema() -> None:
     assert ws.ema_delta_kg == -2.0
 
 
+def test_summarize_week_one_sided_recovery_events_do_not_crash(
+    tmp_path: Path,
+) -> None:
+    # Recovery requires only one of soreness/stress/notes, so a real week can
+    # mix soreness-only, stress-only and notes-only entries. _recovery_summary
+    # must average only present values and never KeyError on a missing field.
+    events = [
+        _ev("recovery", WEEK_START, soreness=4),  # soreness only
+        _ev("recovery", WEEK_START + timedelta(days=1), soreness=2),
+        _ev("recovery", WEEK_START + timedelta(days=2), stress=5),  # stress only
+        _ev("recovery", WEEK_START + timedelta(days=3), notes="tired"),  # notes only
+    ]
+    rec = summarize_week(events, week_start=WEEK_START, today=TODAY).recovery
+    assert rec.logged_days == 4
+    assert rec.avg_soreness == 3.0  # mean of the two present soreness values
+    assert rec.avg_stress == 5.0  # the single present stress value
+
+    # And the full rollup + nudge paths must not crash on this data either.
+    # Log into the week containing TODAY so weeks=1 picks it up.
+    this_week_start = TODAY - timedelta(days=TODAY.weekday())
+    recent_events = [
+        _ev("recovery", this_week_start, soreness=4),
+        _ev("recovery", this_week_start + timedelta(days=1), soreness=2),
+        _ev("recovery", this_week_start + timedelta(days=2), stress=5),
+        _ev("recovery", this_week_start + timedelta(days=3), notes="tired"),
+    ]
+    path = _write_log(tmp_path, recent_events)
+    summary = weekly_rollups(path, weeks=1, today=TODAY)
+    week_rec = summary.weeks[-1].recovery
+    assert week_rec.avg_soreness == 3.0
+    assert week_rec.avg_stress == 5.0
+    nudge = load_and_build_nudge(
+        log_path=path,
+        profile_path=tmp_path / "nope.md",
+        goals_path=tmp_path / "nope2.md",
+        today=TODAY,
+    )
+    assert isinstance(nudge, DailyNudge)
+
+
+def test_summarize_week_recovery_absent_field_is_none() -> None:
+    # When no event carried a given field, its average stays None (not 0/crash).
+    events = [_ev("recovery", WEEK_START, notes="ok")]
+    rec = summarize_week(events, week_start=WEEK_START, today=TODAY).recovery
+    assert rec.logged_days == 1
+    assert rec.avg_soreness is None
+    assert rec.avg_stress is None
+
+
 def test_summarize_week_empty_returns_none_not_zero() -> None:
     rollup = summarize_week([], week_start=WEEK_START, today=TODAY)
     assert rollup.days_with_any_event == 0

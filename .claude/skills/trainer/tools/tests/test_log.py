@@ -123,6 +123,40 @@ def test_corrupt_line_can_raise(tmp_path: Path) -> None:
         read_events(log, on_error="raise")
 
 
+def test_read_events_sorted_oldest_first_despite_disk_order(tmp_path: Path) -> None:
+    # A meal back-logged the next morning lands out of order on disk; reads must
+    # still come back chronological ("oldest first"), as the docstring promises.
+    log = tmp_path / "log.jsonl"
+    append_event(new_event("weight", ts="2026-06-03T07:00:00", kg=80.0), log)
+    append_event(
+        new_event("meal", ts="2026-06-02T20:00:00", kcal=600.0, protein_g=40.0), log
+    )
+    append_event(new_event("weight", ts="2026-06-01T07:00:00", kg=81.0), log)
+    events = read_events(log)
+    assert [e["ts"] for e in events] == [
+        "2026-06-01T07:00:00",
+        "2026-06-02T20:00:00",
+        "2026-06-03T07:00:00",
+    ]
+
+
+def test_sort_is_stable_for_equal_timestamps(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    append_event(new_event("note", ts="2026-06-01T07:00:00", text="first"), log)
+    append_event(new_event("note", ts="2026-06-01T07:00:00", text="second"), log)
+    texts = [e["text"] for e in read_events(log)]  # type: ignore[typeddict-item]
+    assert texts == ["first", "second"]  # equal ts keep file order
+
+
+def test_date_filter_still_works_with_out_of_order_log(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    append_event(_weight("2026-06-04T07:00:00", 80.0), log)  # type: ignore[arg-type]
+    append_event(_weight("2026-06-01T07:00:00", 81.0), log)  # type: ignore[arg-type]
+    append_event(_weight("2026-06-03T07:00:00", 80.5), log)  # type: ignore[arg-type]
+    got = read_events(log, start="2026-06-02", end="2026-06-03")
+    assert [e["ts"][:10] for e in got] == ["2026-06-03"]
+
+
 def test_iter_events_is_lazy_generator(tmp_path: Path) -> None:
     log = tmp_path / "log.jsonl"
     append_event(_weight("2026-06-01T07:00:00", 80.0), log)  # type: ignore[arg-type]

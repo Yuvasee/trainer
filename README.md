@@ -130,6 +130,10 @@ All reads/writes default to `~/.trainer/` (override per-call with
 defined in `tools/schema.py` (the single source of truth): `weight`, `workout`,
 `meal`, `sleep`, `steps`, `recovery`, `note`.
 
+📖 **Full tool & data-schema reference:** [`REFERENCE.md`](REFERENCE.md) —
+every CLI subcommand and flag, the complete event schema (required vs optional
+fields per type), the `~/.trainer/` file layout, and the design invariants.
+
 ---
 
 ## Knowledge base

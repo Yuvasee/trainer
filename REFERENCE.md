@@ -36,6 +36,27 @@ fields (one `- Key: value` line each); free text and comments are ignored.
 `Strategy` (cut / recomp / lean-bulk), `Target rate of change (kg/week)`,
 `Protein target (g/day)` *(optional — overrides the computed default)*.
 
+### Backing up the data home
+
+`~/.trainer/` is the single copy of the user's durable state, so it's worth
+keeping under version control as a **private, local git repo**:
+
+```bash
+git init ~/.trainer && git -C ~/.trainer add -A \
+  && git -C ~/.trainer commit -m "Initial trainer data"
+```
+
+Conventions:
+- **Local-only by default** — no remote is required; the `.git` directory is
+  purely additive and never read by the tools. If the user wants off-machine
+  durability, they can add a *private* remote themselves.
+- **The tools never auto-commit.** History is captured by the append-only
+  `log.jsonl` contract, not by git; committing is a manual, occasional habit
+  (e.g. after a check-in or plan adaptation) so the user stays in control of
+  what's snapshotted.
+- **This repo stays data-free** — the backup repo lives at `~/.trainer/`, wholly
+  separate from the skill's source tree.
+
 ---
 
 ## 2. Event log schema (`log.jsonl`)

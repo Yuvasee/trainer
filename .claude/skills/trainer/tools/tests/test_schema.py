@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from tools.schema import EVENT_TYPES, SchemaError, new_event, validate_event
+from tools.schema import (
+    CANONICAL_KINDS,
+    EVENT_TYPES,
+    SchemaError,
+    new_event,
+    normalize_kind,
+    validate_event,
+)
 
 
 def test_event_types_cover_plan() -> None:
@@ -15,6 +22,7 @@ def test_event_types_cover_plan() -> None:
         "sleep",
         "steps",
         "recovery",
+        "adherence",
         "note",
     }
 
@@ -170,3 +178,300 @@ def test_new_event_defaults_timestamp() -> None:
 def test_new_event_validates() -> None:
     with pytest.raises(SchemaError):
         new_event("weight", kg="nope")
+
+
+# --- Phase 2: new fields (readiness/estimated/source) + adherence type ------
+
+
+def test_validate_accepts_new_optional_fields() -> None:
+    samples = [
+        {
+            "ts": "2026-06-06T12:30:00",
+            "type": "meal",
+            "kcal": 640.0,
+            "protein_g": 45.0,
+            "estimated": True,
+        },
+        {
+            "ts": "2026-06-06T23:00:00",
+            "type": "sleep",
+            "hours": 7.5,
+            "quality": 4,
+            "source": "garmin",
+        },
+        {
+            "ts": "2026-06-06T21:00:00",
+            "type": "steps",
+            "count": 8200,
+            "source": "garmin",
+        },
+        {
+            "ts": "2026-06-06T08:00:00",
+            "type": "recovery",
+            "readiness": 72,
+            "source": "garmin",
+        },
+    ]
+    for s in samples:
+        assert validate_event(s) is s
+
+
+def test_readiness_range_accepts_bounds() -> None:
+    for value in (0, 100, 50):
+        ev = validate_event(
+            {"ts": "2026-06-06T08:00:00", "type": "recovery", "readiness": value}
+        )
+        assert ev["readiness"] == value  # type: ignore[typeddict-item]
+
+
+def test_readiness_out_of_range_rejected() -> None:
+    for value in (-1, 101, 150):
+        with pytest.raises(
+            SchemaError, match="readiness must be between 0 and 100"
+        ):
+            validate_event(
+                {"ts": "2026-06-06T08:00:00", "type": "recovery", "readiness": value}
+            )
+
+
+def test_readiness_satisfies_require_any() -> None:
+    # readiness alone is enough to make a recovery event non-empty.
+    ev = validate_event(
+        {"ts": "2026-06-06T08:00:00", "type": "recovery", "readiness": 60}
+    )
+    assert ev["type"] == "recovery"
+
+
+def test_source_alone_does_not_satisfy_require_any() -> None:
+    # provenance is metadata, not a logged signal.
+    with pytest.raises(SchemaError, match="at least one of"):
+        validate_event(
+            {"ts": "2026-06-06T08:00:00", "type": "recovery", "source": "garmin"}
+        )
+
+
+def test_soreness_stress_quality_range_enforced() -> None:
+    with pytest.raises(SchemaError, match="soreness must be between 1 and 5"):
+        validate_event(
+            {"ts": "2026-06-06T08:00:00", "type": "recovery", "soreness": 6}
+        )
+    with pytest.raises(SchemaError, match="stress must be between 1 and 5"):
+        validate_event(
+            {"ts": "2026-06-06T08:00:00", "type": "recovery", "stress": 0}
+        )
+    with pytest.raises(SchemaError, match="quality must be between 1 and 5"):
+        validate_event(
+            {"ts": "2026-06-06T23:00:00", "type": "sleep", "hours": 7.0, "quality": 9}
+        )
+
+
+def test_negative_sleep_hours_rejected() -> None:
+    with pytest.raises(SchemaError, match="hours must be >= 0"):
+        validate_event(
+            {"ts": "2026-06-06T23:00:00", "type": "sleep", "hours": -1.0}
+        )
+
+
+def test_negative_steps_count_rejected() -> None:
+    with pytest.raises(SchemaError, match="count must be >= 0"):
+        validate_event(
+            {"ts": "2026-06-06T21:00:00", "type": "steps", "count": -100}
+        )
+
+
+def test_negative_weight_kg_rejected() -> None:
+    with pytest.raises(SchemaError, match="kg must be > 0"):
+        validate_event({"ts": "2026-06-06T07:30:00", "type": "weight", "kg": -5.0})
+
+
+def test_zero_weight_kg_rejected() -> None:
+    # A weight of 0 kg is physically impossible and would poison the EMA trend.
+    with pytest.raises(SchemaError, match="kg must be > 0"):
+        validate_event({"ts": "2026-06-06T07:30:00", "type": "weight", "kg": 0.0})
+
+
+def test_negative_workout_duration_rejected() -> None:
+    with pytest.raises(SchemaError, match="duration_min must be >= 0"):
+        validate_event(
+            {
+                "ts": "2026-06-06T18:00:00",
+                "type": "workout",
+                "kind": "run",
+                "duration_min": -30.0,
+            }
+        )
+
+
+def test_negative_meal_kcal_or_protein_rejected() -> None:
+    with pytest.raises(SchemaError, match="kcal must be >= 0"):
+        validate_event(
+            {
+                "ts": "2026-06-06T12:30:00",
+                "type": "meal",
+                "kcal": -100.0,
+                "protein_g": 30.0,
+            }
+        )
+    with pytest.raises(SchemaError, match="protein_g must be >= 0"):
+        validate_event(
+            {
+                "ts": "2026-06-06T12:30:00",
+                "type": "meal",
+                "kcal": 500.0,
+                "protein_g": -5.0,
+            }
+        )
+
+
+def test_non_finite_numbers_rejected() -> None:
+    # json.loads parses the bare literals NaN/Infinity into floats; they must
+    # never reach the append-only log or they poison every downstream average.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(SchemaError, match="kg must be a finite number"):
+            validate_event(
+                {"ts": "2026-06-06T07:30:00", "type": "weight", "kg": bad}
+            )
+        with pytest.raises(SchemaError, match="kcal must be a finite number"):
+            validate_event(
+                {
+                    "ts": "2026-06-06T12:30:00",
+                    "type": "meal",
+                    "kcal": bad,
+                    "protein_g": 30.0,
+                }
+            )
+
+
+def test_zero_values_still_accepted() -> None:
+    # 0 is a legitimate boundary (e.g. a rest day), not an error.
+    assert (
+        validate_event({"ts": "2026-06-06T21:00:00", "type": "steps", "count": 0})[
+            "count"  # type: ignore[typeddict-item]
+        ]
+        == 0
+    )
+    assert (
+        validate_event({"ts": "2026-06-06T23:00:00", "type": "sleep", "hours": 0.0})[
+            "hours"  # type: ignore[typeddict-item]
+        ]
+        == 0.0
+    )
+
+
+def test_meal_estimated_accepts_bool() -> None:
+    for flag in (True, False):
+        ev = validate_event(
+            {
+                "ts": "2026-06-06T12:30:00",
+                "type": "meal",
+                "kcal": 500.0,
+                "protein_g": 30.0,
+                "estimated": flag,
+            }
+        )
+        assert ev["estimated"] is flag  # type: ignore[typeddict-item]
+
+
+def test_meal_estimated_rejects_non_bool() -> None:
+    with pytest.raises(SchemaError, match="estimated must be bool"):
+        validate_event(
+            {
+                "ts": "2026-06-06T12:30:00",
+                "type": "meal",
+                "kcal": 500.0,
+                "protein_g": 30.0,
+                "estimated": "yes",
+            }
+        )
+
+
+def test_bool_still_rejected_for_numeric_fields() -> None:
+    # The bool-expected branch must not weaken the numeric guard elsewhere.
+    with pytest.raises(SchemaError, match="must not be a bool"):
+        validate_event(
+            {"ts": "2026-06-06T07:30:00", "type": "weight", "kg": True}
+        )
+    with pytest.raises(SchemaError, match="must not be a bool"):
+        validate_event(
+            {"ts": "2026-06-06T08:00:00", "type": "recovery", "readiness": True}
+        )
+
+
+def test_adherence_valid_statuses() -> None:
+    for status in ("on-plan", "over", "under"):
+        ev = validate_event(
+            {"ts": "2026-06-06T20:00:00", "type": "adherence", "status": status}
+        )
+        assert ev["status"] == status  # type: ignore[typeddict-item]
+
+
+def test_adherence_accepts_optional_notes() -> None:
+    ev = validate_event(
+        {
+            "ts": "2026-06-06T20:00:00",
+            "type": "adherence",
+            "status": "over",
+            "notes": "birthday cake",
+        }
+    )
+    assert ev["type"] == "adherence"
+
+
+def test_adherence_bad_status_rejected() -> None:
+    with pytest.raises(SchemaError, match="status must be one of"):
+        validate_event(
+            {"ts": "2026-06-06T20:00:00", "type": "adherence", "status": "slacking"}
+        )
+
+
+def test_adherence_requires_status() -> None:
+    with pytest.raises(SchemaError, match="missing required field 'status'"):
+        validate_event({"ts": "2026-06-06T20:00:00", "type": "adherence"})
+
+
+def test_adherence_rejects_unknown_field() -> None:
+    with pytest.raises(SchemaError, match="unexpected field"):
+        validate_event(
+            {
+                "ts": "2026-06-06T20:00:00",
+                "type": "adherence",
+                "status": "on-plan",
+                "mood": "guilty",
+            }
+        )
+
+
+def test_new_optional_fields_still_reject_unknowns() -> None:
+    # Adding optionals must not open the door to arbitrary extra fields.
+    with pytest.raises(SchemaError, match="unexpected field"):
+        validate_event(
+            {
+                "ts": "2026-06-06T21:00:00",
+                "type": "steps",
+                "count": 8200,
+                "device": "watch",
+            }
+        )
+
+
+def test_normalize_kind_rewrites_aliases() -> None:
+    assert normalize_kind("bike") == ("cycling", True)
+    assert normalize_kind("calisthenics") == ("strength", True)
+    assert normalize_kind("core") == ("strength", True)
+    assert normalize_kind("jog") == ("run", True)
+
+
+def test_normalize_kind_canonical_passthrough() -> None:
+    for kind in CANONICAL_KINDS:
+        assert normalize_kind(kind) == (kind, True)
+
+
+def test_normalize_kind_is_case_insensitive_and_trims() -> None:
+    assert normalize_kind("Bike") == ("cycling", True)
+    assert normalize_kind("RUN") == ("run", True)
+    assert normalize_kind("  Jog ") == ("run", True)
+
+
+def test_normalize_kind_unknown_returns_original_unchanged() -> None:
+    assert normalize_kind("crossfit") == ("crossfit", False)
+    assert normalize_kind("HIIT") == ("HIIT", False)  # original case preserved

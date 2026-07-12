@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 
 from tools.log import append_event
 from tools.metrics import (
+    _STRATEGY_TDEE_MULT,
     MetricsInputError,
     Profile,
     TrendPoint,
@@ -20,12 +21,14 @@ from tools.metrics import (
     load_goals,
     load_profile,
     main,
+    observed_tdee,
     parse_kv_markdown,
     project_to_goal,
     rate_of_change,
+    strategy_label,
     weight_trend,
 )
-from tools.schema import WeightEvent, new_event
+from tools.schema import MealEvent, WeightEvent, new_event
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -34,6 +37,18 @@ from tools.schema import WeightEvent, new_event
 
 def _weight(day: str, kg: float) -> WeightEvent:
     return new_event("weight", ts=f"{day}T07:00:00", kg=kg)  # type: ignore[return-value]
+
+
+def _meal(day: str, kcal: float, *, estimated: bool = False) -> MealEvent:
+    fields: dict[str, object] = {"kcal": kcal, "protein_g": 150.0}
+    if estimated:
+        fields["estimated"] = True
+    return new_event("meal", ts=f"{day}T12:00:00", **fields)  # type: ignore[return-value]
+
+
+def _meal_days(start: str, n: int, kcal: float) -> list[MealEvent]:
+    base = date.fromisoformat(start)
+    return [_meal((base + timedelta(days=i)).isoformat(), kcal) for i in range(n)]
 
 
 def _trend_from(points: list[tuple[str, float]]) -> WeightTrend:
@@ -648,3 +663,359 @@ def test_cli_no_weight_events_falls_back_to_profile(
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["bmr_tdee"]["tdee"] == pytest.approx(2759.0)  # uses 80 kg
+
+
+# ---------------------------------------------------------------------------
+# Observed / adaptive TDEE (Phase 4)
+# ---------------------------------------------------------------------------
+
+
+def test_observed_tdee_loss_raises_estimate_above_intake() -> None:
+    # 80.0 -> 78.6 over 14 days => delta -1.4 kg. 12 meal days at 2200 kcal.
+    # observed = 2200 - (-1.4/14*7700) = 2200 + 770 = 2970.
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 78.6)])
+    result = observed_tdee(
+        _meal_days("2026-01-01", 12, 2200.0),
+        trend,
+        formula_tdee_kcal=2400.0,
+        strategy="cut",
+        bmr=1000.0,
+    )
+    assert result.status == "ok"
+    assert result.delta_trend_kg == pytest.approx(-1.4)
+    assert result.mean_daily_kcal == pytest.approx(2200.0)
+    assert result.observed_tdee_kcal == pytest.approx(2970.0)
+    assert result.delta_kcal == pytest.approx(2970.0 - 2400.0)
+    assert result.suggested_target_kcal == pytest.approx(
+        2970.0 * _STRATEGY_TDEE_MULT["cut"]
+    )
+    assert result.window_days_actual == 14
+    assert result.meal_days_logged == 12
+
+
+def test_observed_tdee_gain_lowers_estimate_below_intake() -> None:
+    # 80.0 -> 81.4 over 14 days => delta +1.4 kg. observed = 2200 - 770 = 1430.
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 81.4)])
+    result = observed_tdee(
+        _meal_days("2026-01-01", 12, 2200.0),
+        trend,
+        formula_tdee_kcal=2400.0,
+        strategy="recomp",
+        bmr=1000.0,
+    )
+    assert result.status == "ok"
+    assert result.observed_tdee_kcal == pytest.approx(1430.0)
+    assert result.observed_tdee_kcal < result.mean_daily_kcal  # sign not flipped
+    assert result.bmr_floored is False
+
+
+def test_observed_tdee_sparse_meals_refuses() -> None:
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 78.6)])
+    result = observed_tdee(
+        _meal_days("2026-01-01", 5, 2200.0),
+        trend,
+        formula_tdee_kcal=2400.0,
+        strategy="cut",
+        bmr=1000.0,
+    )
+    assert result.status == "insufficient_meal_days"
+    assert result.observed_tdee_kcal is None
+    assert result.suggested_target_kcal is None
+    assert result.meal_days_logged == 5
+    assert "10" in result.message and "5" in result.message
+
+
+def test_observed_tdee_boundary_ten_meal_days_ok() -> None:
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 78.6)])
+    result = observed_tdee(
+        _meal_days("2026-01-01", 10, 2200.0),
+        trend,
+        formula_tdee_kcal=2400.0,
+        strategy="cut",
+        bmr=1000.0,
+    )
+    assert result.status == "ok"  # boundary is inclusive (>= 10, not > 10)
+    assert result.meal_days_logged == 10
+
+
+def test_observed_tdee_estimated_meals_count() -> None:
+    # 5 measured + 5 estimated = 10 meal days; estimated kcal counts identically.
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 78.6)])
+    est_days = [
+        _meal(d, 2400.0, estimated=True)
+        for d in ("2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-10")
+    ]
+    meals = _meal_days("2026-01-01", 5, 2000.0) + est_days
+    result = observed_tdee(
+        meals, trend, formula_tdee_kcal=2400.0, strategy="cut", bmr=1000.0
+    )
+    assert result.status == "ok"
+    assert result.meal_days_logged == 10
+    # mean over all 10 days = (5*2000 + 5*2400)/10 = 2200 — estimated included.
+    assert result.mean_daily_kcal == pytest.approx(2200.0)
+
+
+def test_observed_tdee_same_day_meals_summed() -> None:
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 78.6)])
+    # 9 single-meal days + one day with two meals (800 + 1400 = 2200).
+    meals = _meal_days("2026-01-01", 9, 2200.0)
+    meals.append(_meal("2026-01-10", 800.0))
+    meals.append(_meal("2026-01-10", 1400.0))
+    result = observed_tdee(
+        meals, trend, formula_tdee_kcal=2400.0, strategy="cut", bmr=1000.0
+    )
+    assert result.status == "ok"
+    assert result.meal_days_logged == 10  # 2026-01-10 counted once
+    assert result.mean_daily_kcal == pytest.approx(2200.0)  # summed to 2200
+
+
+def test_observed_tdee_meals_outside_window_excluded() -> None:
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 78.6)])
+    # 12 meal days in-window + 3 days before the window start — excluded.
+    meals = _meal_days("2025-12-20", 3, 9999.0) + _meal_days("2026-01-01", 12, 2200.0)
+    result = observed_tdee(
+        meals, trend, formula_tdee_kcal=2400.0, strategy="cut", bmr=1000.0
+    )
+    assert result.status == "ok"
+    assert result.meal_days_logged == 12
+    assert result.mean_daily_kcal == pytest.approx(2200.0)
+
+
+def test_observed_tdee_single_weigh_in_refuses() -> None:
+    trend = _trend_from([("2026-01-01", 80.0)])
+    result = observed_tdee(
+        _meal_days("2026-01-01", 15, 2200.0),
+        trend,
+        formula_tdee_kcal=2400.0,
+        strategy="cut",
+        bmr=1000.0,
+    )
+    assert result.status == "insufficient_weight_trend"
+    assert result.window_days_actual is None
+    assert result.meal_days_logged == 0
+    assert result.bmr_floored is False
+
+
+def test_observed_tdee_short_trend_refuses() -> None:
+    # Two weigh-ins < 7 days apart => not enough span.
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-04", 79.5)])
+    result = observed_tdee(
+        _meal_days("2026-01-01", 15, 2200.0),
+        trend,
+        formula_tdee_kcal=2400.0,
+        strategy="cut",
+        bmr=1000.0,
+    )
+    assert result.status == "insufficient_weight_trend"
+
+
+def test_observed_tdee_window_clamped_to_data() -> None:
+    # 14-day trend, default 28-day window: actual span is clamped to 14.
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 78.6)])
+    result = observed_tdee(
+        _meal_days("2026-01-01", 12, 2200.0),
+        trend,
+        formula_tdee_kcal=2400.0,
+        strategy="cut",
+        bmr=1000.0,
+        window_days=28,
+    )
+    assert result.status == "ok"
+    assert result.window_days_requested == 28
+    assert result.window_days_actual == 14
+
+
+def test_observed_tdee_suggested_target_floored_at_bmr() -> None:
+    # observed = 1430 (as in the gain test); "cut" mult 0.85 => 1215.5 suggested,
+    # which is below a high bmr, so the result must be clamped to bmr.
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 81.4)])
+    result = observed_tdee(
+        _meal_days("2026-01-01", 12, 2200.0),
+        trend,
+        formula_tdee_kcal=2400.0,
+        strategy="cut",
+        bmr=1600.0,
+    )
+    assert result.status == "ok"
+    assert result.observed_tdee_kcal == pytest.approx(1430.0)
+    assert result.suggested_target_kcal == pytest.approx(1600.0)
+    assert result.bmr_floored is True
+
+
+# --- CLI ---
+
+
+def _write_tdee_state(tmp_path: Path) -> tuple[Path, Path, Path]:
+    profile = tmp_path / "profile.md"
+    profile.write_text(PROFILE_TEXT, encoding="utf-8")
+    goals = tmp_path / "goals.md"
+    goals.write_text(
+        "- Target weight (kg): 75\n- Strategy (cut / recomp / lean-bulk): cut\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "log.jsonl"
+    weights = [_weight("2026-01-01", 80.0), _weight("2026-01-15", 78.6)]
+    events = weights + _meal_days("2026-01-01", 12, 2200.0)
+    log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    return profile, goals, log
+
+
+def test_cli_tdee_observed_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile, goals, log = _write_tdee_state(tmp_path)
+    rc = main(
+        [
+            "--log", str(log), "--profile", str(profile), "--goals", str(goals),
+            "--json", "tdee-observed",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["meal_days_logged"] == 12
+    assert payload["window_days_actual"] == 14
+    obs = payload["observed_tdee_kcal"]
+    assert obs is not None
+    # Relationships hold regardless of the EMA-smoothed trend value.
+    assert payload["delta_kcal"] == pytest.approx(obs - payload["formula_tdee_kcal"])
+    assert payload["suggested_target_kcal"] == pytest.approx(
+        obs * _STRATEGY_TDEE_MULT["cut"]
+    )
+
+
+def test_cli_tdee_observed_bmr_floor_prints_safety_note(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Low intake (1600 kcal/day) on a "cut" drives the suggested target below the
+    # ~1780 BMR, so it must be clamped and the output must explain *why* in plain
+    # language rather than the bare, self-contradictory "[BMR floor]" tag.
+    profile = tmp_path / "profile.md"
+    profile.write_text(PROFILE_TEXT, encoding="utf-8")
+    goals = tmp_path / "goals.md"
+    goals.write_text(
+        "- Target weight (kg): 75\n- Strategy (cut / recomp / lean-bulk): cut\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "log.jsonl"
+    events = [_weight("2026-01-01", 80.0), _weight("2026-01-15", 79.4)]
+    events += _meal_days("2026-01-01", 12, 1600.0)
+    log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    rc = main(
+        ["--log", str(log), "--profile", str(profile), "--goals", str(goals),
+         "tdee-observed"]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Safety:" in out
+    assert "BMR" in out
+    assert "[BMR floor]" not in out
+
+
+def test_cli_tdee_observed_bmr_floor_note_is_strategy_neutral(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The BMR floor is strategy-agnostic (bmr_floored = suggested < bmr), so a
+    # recomp/lean-bulk user can also hit it. The Safety note must NOT hardcode
+    # cut-only wording ("faster cut") and must render the strategy label without
+    # the raw `lean_bulk` underscore token.
+    profile = tmp_path / "profile.md"
+    profile.write_text(PROFILE_TEXT, encoding="utf-8")
+    goals = tmp_path / "goals.md"
+    goals.write_text(
+        "- Target weight (kg): 82\n"
+        "- Strategy (cut / recomp / lean-bulk): lean-bulk\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "log.jsonl"
+    # Low intake (1400) while gaining weight drives observed TDEE well below the
+    # ~1780 BMR; even the 1.10 lean-bulk multiplier stays under BMR -> floored.
+    events = [_weight("2026-01-01", 80.0), _weight("2026-01-15", 80.8)]
+    events += _meal_days("2026-01-01", 12, 1400.0)
+    log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    rc = main(
+        ["--log", str(log), "--profile", str(profile), "--goals", str(goals),
+         "tdee-observed"]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Safety:" in out
+    # Pretty label, not the raw enum token.
+    assert "lean-bulk" in out
+    assert "lean_bulk" not in out
+    # No cut-only wording leaking into a lean-bulk user's note.
+    assert "faster cut" not in out
+
+
+def test_strategy_label_all_strategies() -> None:
+    # V-008/S4: every enum value renders without the raw underscore token,
+    # including recomp (previously untested).
+    assert strategy_label("cut") == "cut"
+    assert strategy_label("recomp") == "recomp"
+    assert strategy_label("lean_bulk") == "lean-bulk"
+
+
+def test_cli_targets_pretty_strategy_label(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # V-008: `metrics targets` must render the human label, not raw `lean_bulk`.
+    profile = tmp_path / "profile.md"
+    profile.write_text(PROFILE_TEXT, encoding="utf-8")
+    goals = tmp_path / "goals.md"
+    goals.write_text(
+        "- Target weight (kg): 75\n- Strategy (cut / recomp / lean-bulk): lean-bulk\n",
+        encoding="utf-8",
+    )
+    empty_log = tmp_path / "empty.jsonl"
+    empty_log.write_text("", encoding="utf-8")
+    rc = main(
+        ["--profile", str(profile), "--goals", str(goals),
+         "--log", str(empty_log), "targets"]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Target (lean-bulk):" in out
+    assert "lean_bulk" not in out
+    assert "[BMR floor]" not in out
+
+
+def test_cli_tdee_observed_sparse_meals_returns_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile = tmp_path / "profile.md"
+    profile.write_text(PROFILE_TEXT, encoding="utf-8")
+    goals = tmp_path / "goals.md"
+    goals.write_text("- Strategy (cut / recomp / lean-bulk): cut\n", encoding="utf-8")
+    log = tmp_path / "log.jsonl"
+    lines = [
+        json.dumps(_weight("2026-01-01", 80.0)),
+        json.dumps(_weight("2026-01-15", 78.6)),
+    ]
+    lines += [json.dumps(m) for m in _meal_days("2026-01-01", 3, 2200.0)]
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rc = main(
+        ["--log", str(log), "--profile", str(profile), "--goals", str(goals),
+         "tdee-observed"]
+    )
+    assert rc == 2
+    assert "error" in capsys.readouterr().err
+
+
+def test_cli_tdee_observed_no_trend_returns_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile = tmp_path / "profile.md"
+    profile.write_text(PROFILE_TEXT, encoding="utf-8")
+    goals = tmp_path / "goals.md"
+    goals.write_text("- Strategy (cut / recomp / lean-bulk): cut\n", encoding="utf-8")
+    log = tmp_path / "log.jsonl"
+    lines = [json.dumps(_weight("2026-01-01", 80.0))]
+    lines += [json.dumps(m) for m in _meal_days("2026-01-01", 15, 2200.0)]
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rc = main(
+        ["--log", str(log), "--profile", str(profile), "--goals", str(goals),
+         "tdee-observed"]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "error" in err and "trend" in err

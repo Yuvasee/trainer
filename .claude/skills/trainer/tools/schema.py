@@ -10,6 +10,8 @@ log format never drifts between writer and reader.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, NotRequired, TypedDict, get_args
@@ -25,10 +27,42 @@ EventType = Literal[
     "sleep",
     "steps",
     "recovery",
+    "adherence",
     "note",
 ]
 
 EVENT_TYPES: tuple[EventType, ...] = get_args(EventType)
+
+# Canonical workout kinds and the aliases we fold into them. This is the single
+# source of truth for workout vocabulary. Normalization is opt-in, not part of
+# this module's write path: ``new_event``/``validate_event`` accept ``kind`` as
+# given and never call ``normalize_kind`` themselves. Today the only caller is
+# the CLI ``log add`` boundary (``log.py._cmd_add``), which normalizes before
+# building the event; callers going through ``new_event``/``log_event``
+# directly, or reading historical rows, get whatever string was written.
+# Matching is case-insensitive (see ``normalize_kind``); unknown kinds are
+# accepted as-is.
+CANONICAL_KINDS: frozenset[str] = frozenset(
+    {"strength", "run", "cycling", "yoga", "swim", "mobility", "dance"}
+)
+
+WORKOUT_KIND_ALIASES: dict[str, str] = {
+    "bike": "cycling",
+    "calisthenics": "strength",
+    "core": "strength",
+    "jog": "run",
+    # Garmin Connect activity types (verified against a real Activities.csv
+    # export, 2026-07-12) fold onto the same canonical kinds.
+    "running": "run",
+    "trail running": "run",
+    "treadmill running": "run",
+    "indoor cycling": "cycling",
+    "road cycling": "cycling",
+    "strength training": "strength",
+    "swimming": "swim",
+    "lap swimming": "swim",
+    "open water swimming": "swim",
+}
 
 
 class BaseEvent(TypedDict):
@@ -46,27 +80,38 @@ class WorkoutEvent(BaseEvent):
     kind: str  # e.g. "strength", "run", "mobility"
     duration_min: float
     notes: NotRequired[str]
+    source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
 
 
 class MealEvent(BaseEvent):
     kcal: float
     protein_g: float
     notes: NotRequired[str]
+    estimated: NotRequired[bool]  # True when kcal/protein are eyeballed, not measured
 
 
 class SleepEvent(BaseEvent):
     hours: float
     quality: NotRequired[int]  # 1-5 subjective
+    source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
 
 
 class StepsEvent(BaseEvent):
     count: int
+    source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
 
 
 class RecoveryEvent(BaseEvent):
     # All optional, but at least one must be present (see _FIELD_SPECS).
     soreness: NotRequired[int]  # 1-5
     stress: NotRequired[int]  # 1-5
+    readiness: NotRequired[int]  # 0-100 (e.g. a Garmin/whoop readiness score)
+    notes: NotRequired[str]
+    source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
+
+
+class AdherenceEvent(BaseEvent):
+    status: str  # "on-plan" | "over" | "under"
     notes: NotRequired[str]
 
 
@@ -81,6 +126,7 @@ Event = (
     | SleepEvent
     | StepsEvent
     | RecoveryEvent
+    | AdherenceEvent
     | NoteEvent
 )
 
@@ -97,9 +143,9 @@ class SchemaError(ValueError):
 def validate_event(obj: Any) -> Event:
     """Validate a decoded JSON object and return it as a typed event.
 
-    Raises :class:`SchemaError` on any structural or type problem. This is the
-    single gate every writer must pass through so malformed events never reach
-    the append-only log.
+    Raises :class:`SchemaError` on any structural, type, or value problem. This
+    is the single gate every writer must pass through so malformed events never
+    reach the append-only log.
     """
     if not isinstance(obj, dict):
         raise SchemaError(f"event must be an object, got {type(obj).__name__}")
@@ -128,6 +174,14 @@ def validate_event(obj: Any) -> Event:
             f"{etype} event needs at least one of: {wanted}"
         )
 
+    # Value constraints run last, on fields that already passed the type gate.
+    # Required fields are guaranteed present here; optionals are checked only when set.
+    for name, check in spec.constraints.items():
+        if name in obj:
+            problem = check(obj[name])
+            if problem is not None:
+                raise SchemaError(f"{etype}.{name} {problem}")
+
     return obj  # type: ignore[return-value]
 
 
@@ -143,17 +197,42 @@ def new_event(etype: EventType, ts: str | None = None, **fields: Any) -> Event:
     return validate_event(payload)
 
 
+def normalize_kind(raw: str) -> tuple[str, bool]:
+    """Fold a workout ``kind`` to its canonical form.
+
+    Matching is case-insensitive and ignores surrounding whitespace. Returns
+    ``(canonical_kind, True)`` when ``raw`` is a known alias or canonical kind,
+    and ``(raw, False)`` — the original string, untouched — when it is unknown.
+    Pure and silent: callers decide whether an unknown kind deserves a warning.
+    """
+    key = raw.strip().lower()
+    if key in WORKOUT_KIND_ALIASES:
+        return WORKOUT_KIND_ALIASES[key], True
+    if key in CANONICAL_KINDS:
+        return key, True
+    return raw, False
+
+
 # ---------------------------------------------------------------------------
 # Internals
 # ---------------------------------------------------------------------------
 
 # Per-type required vs optional fields, each mapping field -> accepted python
 # type(s). bool is excluded from int/float because ``isinstance(True, int)`` is
-# True in Python and we don't want flags silently passing as numbers. Optional
-# fields, when present, are still type-checked; unknown fields are still
+# True in Python and we don't want flags silently passing as numbers; a field
+# that genuinely wants a bool (e.g. meal.estimated) declares ``bool`` explicitly.
+# Optional fields, when present, are still type-checked; unknown fields are still
 # rejected. ``require_any`` (used by ``recovery``) demands at least one of the
 # listed fields so an otherwise all-optional event can't be logged empty.
+# ``constraints`` maps a field to a :data:`Validator` enforcing value-level rules
+# (ranges, enums); it runs after the type gate, so validators may assume the
+# value already has the right python type.
 TypeSpec = type | tuple[type, ...]
+
+# A validator receives an already-type-checked value and returns ``None`` if it
+# is acceptable, or a short message fragment (e.g. "must be between 1 and 5")
+# that is appended after "<etype>.<field> " to form the SchemaError message.
+Validator = Callable[[Any], str | None]
 
 
 @dataclass(frozen=True)
@@ -161,22 +240,113 @@ class _FieldSpec:
     required: dict[str, TypeSpec]
     optional: dict[str, TypeSpec] = field(default_factory=dict)
     require_any: frozenset[str] = frozenset()
+    constraints: dict[str, Validator] = field(default_factory=dict)
 
+
+def _in_range(lo: int, hi: int) -> Validator:
+    """A validator asserting ``lo <= value <= hi`` (inclusive)."""
+
+    def check(value: Any) -> str | None:
+        if not (lo <= value <= hi):
+            return f"must be between {lo} and {hi}"
+        return None
+
+    return check
+
+
+def _one_of(*allowed: str) -> Validator:
+    """A validator asserting ``value`` is one of ``allowed``."""
+
+    def check(value: Any) -> str | None:
+        if value not in allowed:
+            return f"must be one of {list(allowed)}"
+        return None
+
+    return check
+
+
+def _require_finite(value: Any) -> str | None:
+    """Reject non-finite floats (NaN / ±Infinity).
+
+    ``json.loads`` parses the bare literals ``NaN``/``Infinity`` into floats,
+    so without this guard they slip through the numeric validators and land in
+    the append-only log, permanently poisoning every downstream average / EMA /
+    TDEE (they all collapse to ``nan``).
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return "must be a finite number"
+    return None
+
+
+def _non_negative(value: Any) -> str | None:
+    """A validator asserting ``value`` is finite and ``>= 0`` (no upper bound)."""
+    if (err := _require_finite(value)) is not None:
+        return err
+    if value < 0:
+        return "must be >= 0"
+    return None
+
+
+def _strictly_positive(value: Any) -> str | None:
+    """A validator asserting ``value`` is finite and strictly ``> 0``.
+
+    Used for quantities where 0 is physically impossible and would corrupt
+    downstream trends (e.g. a ``weight.kg`` of 0 poisons the EMA weight trend
+    and the observed-TDEE derivation).
+    """
+    if (err := _require_finite(value)) is not None:
+        return err
+    if value <= 0:
+        return "must be > 0"
+    return None
+
+
+_ONE_TO_FIVE = _in_range(1, 5)
 
 _FIELD_SPECS: dict[EventType, _FieldSpec] = {
-    "weight": _FieldSpec(required={"kg": float}),
+    "weight": _FieldSpec(
+        required={"kg": float}, constraints={"kg": _strictly_positive}
+    ),
     "workout": _FieldSpec(
-        required={"kind": str, "duration_min": float}, optional={"notes": str}
+        required={"kind": str, "duration_min": float},
+        optional={"notes": str, "source": str},
+        constraints={"duration_min": _non_negative},
     ),
     "meal": _FieldSpec(
-        required={"kcal": float, "protein_g": float}, optional={"notes": str}
+        required={"kcal": float, "protein_g": float},
+        optional={"notes": str, "estimated": bool},
+        constraints={"kcal": _non_negative, "protein_g": _non_negative},
     ),
-    "sleep": _FieldSpec(required={"hours": float}, optional={"quality": int}),
-    "steps": _FieldSpec(required={"count": int}),
+    "sleep": _FieldSpec(
+        required={"hours": float},
+        optional={"quality": int, "source": str},
+        constraints={"quality": _ONE_TO_FIVE, "hours": _non_negative},
+    ),
+    "steps": _FieldSpec(
+        required={"count": int},
+        optional={"source": str},
+        constraints={"count": _non_negative},
+    ),
     "recovery": _FieldSpec(
         required={},
-        optional={"soreness": int, "stress": int, "notes": str},
-        require_any=frozenset({"soreness", "stress", "notes"}),
+        optional={
+            "soreness": int,
+            "stress": int,
+            "readiness": int,
+            "notes": str,
+            "source": str,
+        },
+        require_any=frozenset({"soreness", "stress", "readiness", "notes"}),
+        constraints={
+            "soreness": _ONE_TO_FIVE,
+            "stress": _ONE_TO_FIVE,
+            "readiness": _in_range(0, 100),
+        },
+    ),
+    "adherence": _FieldSpec(
+        required={"status": str},
+        optional={"notes": str},
+        constraints={"status": _one_of("on-plan", "over", "under")},
     ),
     "note": _FieldSpec(required={"text": str}),
 }
@@ -208,6 +378,15 @@ def _check_type(
     expected: TypeSpec,
     etype: EventType,
 ) -> None:
+    # A field that expects a bool must get exactly a bool (and nothing else does).
+    if expected is bool:
+        if not isinstance(value, bool):
+            raise SchemaError(
+                f"{etype}.{name} must be bool, got {type(value).__name__}"
+            )
+        return
+    # Everywhere else bool is rejected: isinstance(True, int) is True in Python
+    # and we don't want flags silently passing as numbers.
     if isinstance(value, bool):
         raise SchemaError(f"{etype}.{name} must not be a bool")
     # Accept ints where a float is expected (JSON has no float/int distinction

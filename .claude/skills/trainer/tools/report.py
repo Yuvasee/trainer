@@ -37,12 +37,14 @@ from tools.metrics import (
     Projection,
     RateCheck,
     WeightTrend,
+    bmr_floor_note,
     compute_bmr_tdee,
     compute_macros,
     load_goals,
     load_profile,
     project_to_goal,
     rate_of_change,
+    strategy_label,
     weight_trend,
 )
 from tools.paths import ensure_home, today_path
@@ -55,6 +57,9 @@ _PROTEIN_LOW_FRAC = 0.85  # flag when avg protein < 85% of target
 _SLEEP_LOW_HOURS = 7.0
 _HIGH_SORENESS = 4.0
 _LOW_MEAL_DAYS = 2
+_SPARSE_MEAL_DAYS = 4  # < 4 covered days/week => nutrition too sparse to correlate
+_LOW_READINESS = 40  # latest readiness below this => back-off headline
+_SPARSE_NUTRITION_MSG = "nutrition data too sparse to correlate with weight trend"
 
 
 class ReportError(Exception):
@@ -112,6 +117,15 @@ class RecoverySummary:
     logged_days: int
     avg_soreness: float | None
     avg_stress: float | None
+    avg_readiness: float | None
+    latest_readiness: int | None  # most-recent-by-ts readiness in the week
+
+
+@dataclass(frozen=True)
+class AdherenceSummary:
+    logged_days: int
+    count: int
+    by_status: tuple[tuple[str, int], ...]  # (status, count), busiest first
 
 
 @dataclass(frozen=True)
@@ -128,6 +142,9 @@ class WeeklyRollup:
     sleep: SleepSummary
     steps: StepsSummary
     recovery: RecoverySummary
+    adherence: AdherenceSummary
+    nutrition_coverage_days: int  # |meal-days ∪ adherence-days|
+    nutrition_sparse: bool  # non-partial & coverage < _SPARSE_MEAL_DAYS
     notes: tuple[str, ...]
 
 
@@ -197,12 +214,23 @@ def summarize_week(
 
     iso_year, iso_week, _ = week_start.isocalendar()
     days_with_event = len({_event_day(ev) for ev in in_week})
+    partial = week_end >= today
+
+    # Nutrition coverage = meal-days OR adherence-days (adherence is SOFT
+    # coverage: an adherence-logged day counts even without a full meal, and a
+    # day carrying both counts once). Sparse only makes sense for a completed
+    # week, so partial weeks are never flagged.
+    meal_days = {_event_day(ev) for ev in by_type["meal"]}
+    adherence_days = {_event_day(ev) for ev in by_type["adherence"]}
+    coverage_days = len(meal_days | adherence_days)
+    nutrition_sparse = (not partial) and coverage_days < _SPARSE_MEAL_DAYS
+
     return WeeklyRollup(
         iso_year=iso_year,
         iso_week=iso_week,
         week_start=week_start,
         week_end=week_end,
-        partial=week_end >= today,
+        partial=partial,
         days_with_any_event=days_with_event,
         weight=_weight_summary(by_type["weight"], week_start, week_end, trend),
         meals=_meal_summary(by_type["meal"]),
@@ -210,6 +238,9 @@ def summarize_week(
         sleep=_sleep_summary(by_type["sleep"]),
         steps=_steps_summary(by_type["steps"]),
         recovery=_recovery_summary(by_type["recovery"]),
+        adherence=_adherence_summary(by_type["adherence"]),
+        nutrition_coverage_days=coverage_days,
+        nutrition_sparse=nutrition_sparse,
         notes=tuple(str(ev["text"]) for ev in by_type["note"]),  # type: ignore[typeddict-item]
     )
 
@@ -414,10 +445,12 @@ def render_nudge(nudge: DailyNudge) -> str:
     ]
     if nudge.macros is not None and nudge.bmr_tdee is not None:
         m, bt = nudge.macros, nudge.bmr_tdee
-        floor = " [BMR floor]" if m.bmr_floored else ""
         lines.append(
-            f"- Calories: {m.kcal:.0f} kcal (TDEE {bt.tdee:.0f}, {m.strategy}){floor}"
+            f"- Calories: {m.kcal:.0f} kcal "
+            f"(TDEE {bt.tdee:.0f}, {strategy_label(m.strategy)})"
         )
+        if m.bmr_floored:
+            lines.append(f"- {bmr_floor_note(m.kcal, m.strategy)}")
         lines.append(
             f"- Protein {m.protein_g:.0f} g · Fat {m.fat_g:.0f} g · "
             f"Carbs {m.carbs_g:.0f} g"
@@ -460,11 +493,14 @@ def render_rollups(summary: HistorySummary) -> str:
     header = (
         "# Weekly history\n\n"
         "| Week start | Wt(EMA Δ) | kcal/d | prot/d | workouts(min) | "
-        "sleep | steps | sore/stress |\n"
-        "|---|---|---|---|---|---|---|---|"
+        "sleep | steps | sore/stress | nutr |\n"
+        "|---|---|---|---|---|---|---|---|---|"
     )
     rows = [_rollup_row(w) for w in summary.weeks]
-    return "\n".join([header, *rows]) + "\n"
+    body = "\n".join([header, *rows])
+    if any(w.nutrition_sparse for w in summary.weeks):
+        body += f"\n\n> `!` = {_SPARSE_NUTRITION_MSG}."
+    return body + "\n"
 
 
 def write_today(nudge: DailyNudge, path: Path | None = None) -> Path:
@@ -594,8 +630,12 @@ def _workout_summary(events: Sequence[Event]) -> WorkoutSummary:
 
 
 def _sleep_summary(events: Sequence[Event]) -> SleepSummary:
+    # `hours` is required on sleep events, but `quality` is optional (Garmin
+    # imports and lightweight manual logs omit it), so read it defensively and
+    # average only the values actually present. _mean([]) is None, so a
+    # quality-less week degrades to "no data" rather than crashing on KeyError.
     hours = [float(ev["hours"]) for ev in events]  # type: ignore[typeddict-item]
-    quality = [float(ev["quality"]) for ev in events]  # type: ignore[typeddict-item]
+    quality = [float(q) for ev in events if (q := ev.get("quality")) is not None]
     return SleepSummary(
         logged_nights=len(events),
         avg_hours=_mean(hours),
@@ -613,16 +653,39 @@ def _steps_summary(events: Sequence[Event]) -> StepsSummary:
 
 
 def _recovery_summary(events: Sequence[Event]) -> RecoverySummary:
-    # soreness/stress are optional on recovery events (schema requires only one
-    # of soreness/stress/notes), so read them defensively and average only the
-    # values actually present. _mean([]) is None, so a metric no event carried
-    # stays None rather than crashing on a missing key.
+    # soreness/stress/readiness are optional on recovery events (schema requires
+    # only one of soreness/stress/readiness/notes), so read them defensively and
+    # average only the values actually present. _mean([]) is None, so a metric no
+    # event carried stays None rather than crashing on a missing key.
     soreness = [float(s) for ev in events if (s := ev.get("soreness")) is not None]
     stress = [float(s) for ev in events if (s := ev.get("stress")) is not None]
+    readiness = [
+        (str(ev["ts"]), int(r))
+        for ev in events
+        if (r := ev.get("readiness")) is not None
+    ]
+    latest_readiness = (
+        max(readiness, key=lambda tv: tv[0])[1] if readiness else None
+    )
     return RecoverySummary(
         logged_days=len(events),
         avg_soreness=_mean(soreness),
         avg_stress=_mean(stress),
+        avg_readiness=_mean([float(v) for _, v in readiness]),
+        latest_readiness=latest_readiness,
+    )
+
+
+def _adherence_summary(events: Sequence[Event]) -> AdherenceSummary:
+    days = {_event_day(ev) for ev in events}
+    counts: dict[str, int] = defaultdict(int)
+    for ev in events:
+        counts[str(ev["status"])] += 1  # type: ignore[typeddict-item]
+    by_status = tuple(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    return AdherenceSummary(
+        logged_days=len(days),
+        count=len(events),
+        by_status=by_status,
     )
 
 
@@ -648,6 +711,20 @@ def _derive_flags(
         flags.append(NudgeFlag("wrong_direction", 3, projection.message))
 
     if recent is not None:
+        # Readiness fires regardless of `partial` — a low score today is
+        # actionable immediately (recovery overrides load). Severity 3 + a
+        # low-sorting code makes it win the headline over other act-band flags.
+        readiness = recent.recovery.latest_readiness
+        if readiness is not None and readiness < _LOW_READINESS:
+            flags.append(
+                NudgeFlag(
+                    "low_readiness",
+                    3,
+                    f"Readiness {readiness}/100 is low — back off today: drop "
+                    f"intensity/volume or take a recovery day "
+                    f"(recovery.md; recovery overrides load).",
+                )
+            )
         meals = recent.meals
         if (
             macros is not None
@@ -734,11 +811,13 @@ def _render_recent(week: WeeklyRollup | None) -> str:
         f"workouts {week.workouts.count} ({week.workouts.total_minutes:.0f} min) · "
         f"sleep {week.sleep.logged_nights}n"
     )
+    ready = week.recovery.latest_readiness
+    ready_str = f" · readiness {ready}/100" if ready is not None else ""
     avg = (
-        f"- Avg: {_fmt(week.meals.avg_kcal_per_logged_day, '0')} kcal/"
-        f"{_fmt(week.meals.avg_protein_per_logged_day, '0')} g protein · "
-        f"sleep {_fmt(week.sleep.avg_hours, '1')} h · "
-        f"steps {_fmt(week.steps.avg_steps, '0')}"
+        f"- Avg: {_fmt(week.meals.avg_kcal_per_logged_day, '.0f')} kcal/"
+        f"{_fmt(week.meals.avg_protein_per_logged_day, '.0f')} g protein · "
+        f"sleep {_fmt(week.sleep.avg_hours, '.1f')} h · "
+        f"steps {_fmt(week.steps.avg_steps, '.0f')}{ready_str}"
     )
     return "\n".join([header, logged, avg])
 
@@ -746,13 +825,17 @@ def _render_recent(week: WeeklyRollup | None) -> str:
 def _rollup_row(w: WeeklyRollup) -> str:
     delta = w.weight.ema_delta_kg
     wt = _fmt(delta, "+.1f") if delta is not None else "—"
+    nutr = f"{w.nutrition_coverage_days}{'!' if w.nutrition_sparse else ''}"
+    soreness = _fmt(w.recovery.avg_soreness, ".1f")
+    stress = _fmt(w.recovery.avg_stress, ".1f")
     return (
         f"| {w.week_start}{'*' if w.partial else ''} | {wt} | "
-        f"{_fmt(w.meals.avg_kcal_per_logged_day, '0')} | "
-        f"{_fmt(w.meals.avg_protein_per_logged_day, '0')} | "
+        f"{_fmt(w.meals.avg_kcal_per_logged_day, '.0f')} | "
+        f"{_fmt(w.meals.avg_protein_per_logged_day, '.0f')} | "
         f"{w.workouts.count}({w.workouts.total_minutes:.0f}) | "
-        f"{_fmt(w.sleep.avg_hours, '1')} | {_fmt(w.steps.avg_steps, '0')} | "
-        f"{_fmt(w.recovery.avg_soreness, '1')}/{_fmt(w.recovery.avg_stress, '1')} |"
+        f"{_fmt(w.sleep.avg_hours, '.1f')} | {_fmt(w.steps.avg_steps, '.0f')} | "
+        f"{soreness}/{stress} | "
+        f"{nutr} |"
     )
 
 

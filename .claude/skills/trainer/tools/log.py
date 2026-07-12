@@ -24,13 +24,16 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from tools.garmin import GarminParseError, parse_garmin_export
 from tools.paths import ensure_home, log_path
 from tools.schema import (
+    CANONICAL_KINDS,
     EVENT_TYPES,
     Event,
     EventType,
     SchemaError,
     new_event,
+    normalize_kind,
     validate_event,
 )
 
@@ -169,7 +172,7 @@ def resolve_log_path(path: Path | None = None) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint: ``add`` appends an event, ``list`` queries events."""
+    """CLI entrypoint: ``add`` appends, ``list`` queries, ``import`` ingests exports."""
     parser = argparse.ArgumentParser(
         prog="log", description="Append-only trainer event log."
     )
@@ -199,6 +202,13 @@ def main(argv: list[str] | None = None) -> int:
     p_list.add_argument("--until", default=None, help="inclusive end date/datetime")
     p_list.set_defaults(func=_cmd_list)
 
+    p_import = sub.add_parser(
+        "import", help="import an external export into the log"
+    )
+    p_import.add_argument("provider", choices=["garmin"], help="export source")
+    p_import.add_argument("file", help="path to the exported CSV")
+    p_import.set_defaults(func=_cmd_import)
+
     args = parser.parse_args(argv)
     try:
         return cast(int, args.func(args))
@@ -220,6 +230,19 @@ def _cmd_add(args: argparse.Namespace) -> int:
             print(f"error: --set expects KEY=VALUE, got {item!r}", file=sys.stderr)
             return 2
         fields[key] = _coerce(raw)
+
+    # Normalize workout kind to canonical vocabulary before validation/append.
+    if args.type == "workout" and isinstance(fields.get("kind"), str):
+        normalized, known = normalize_kind(fields["kind"])
+        if not known:
+            print(
+                f"warning: unknown workout kind {fields['kind']!r}; "
+                f"logging as-is (canonical kinds: "
+                f"{', '.join(sorted(CANONICAL_KINDS))})",
+                file=sys.stderr,
+            )
+        fields["kind"] = normalized
+
     event = log_event(
         cast(EventType, args.type), ts=args.ts, path=_path_arg(args), **fields
     )
@@ -237,6 +260,75 @@ def _cmd_list(args: argparse.Namespace) -> int:
     for event in events:
         print(json.dumps(event, ensure_ascii=False))
     return 0
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    if args.provider != "garmin":  # argparse choices already guard this
+        print(f"error: unknown import provider {args.provider!r}", file=sys.stderr)
+        return 2
+    try:
+        parsed = parse_garmin_export(Path(args.file))
+    except GarminParseError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    log = _path_arg(args)
+    existing_events = read_events(path=log)
+    existing = _existing_type_date_keys(existing_events)
+    readiness_dates = _existing_recovery_readiness_dates(existing_events)
+    workout_ts = {ev["ts"] for ev in existing_events if ev["type"] == "workout"}
+    imported = skipped = 0
+    for ev in parsed:
+        day = ev["ts"][:10]
+        etype = ev["type"]
+        if etype == "workout":
+            # Multiple workouts per day are normal (e.g. a two-leg bike
+            # commute), so day-granular dedup would drop real sessions.
+            # Garmin start times are stable, so exact-ts dedup keeps
+            # re-imports idempotent. NB: a manually logged session has a
+            # different ts and is NOT deduped against its Garmin twin.
+            if ev["ts"] in workout_ts:
+                skipped += 1
+                continue
+        elif etype == "recovery" and ev.get("readiness") is not None:
+            # Field-aware dedup: a same-day manual recovery row without a
+            # readiness value (e.g. soreness-only) must not block the Garmin
+            # readiness row from a separate import — only skip once a
+            # readiness value for that day is already on record.
+            if day in readiness_dates:
+                skipped += 1
+                continue
+        elif (etype, day) in existing:
+            skipped += 1
+            continue
+        append_event(ev, path=log)  # re-validated on the append path
+        existing.add((etype, day))
+        if etype == "workout":
+            workout_ts.add(ev["ts"])
+        if etype == "recovery" and ev.get("readiness") is not None:
+            readiness_dates.add(day)
+        imported += 1
+    print(f"imported {imported}, skipped {skipped}")
+    return 0
+
+
+def _existing_type_date_keys(events: Iterable[Event]) -> set[tuple[str, str]]:
+    """Set of ``(type, YYYY-MM-DD)`` already present, for idempotent import dedup."""
+    return {(ev["type"], ev["ts"][:10]) for ev in events}
+
+
+def _existing_recovery_readiness_dates(events: Iterable[Event]) -> set[str]:
+    """Days that already carry a recovery event with a ``readiness`` value.
+
+    Used to field-aware-dedup Garmin readiness imports: a same-day manual
+    recovery event that only logged e.g. soreness must not shadow an
+    incoming readiness row (see :func:`_cmd_import`).
+    """
+    return {
+        ev["ts"][:10]
+        for ev in events
+        if ev["type"] == "recovery" and ev.get("readiness") is not None  # type: ignore[typeddict-item]
+    }
 
 
 def _path_arg(args: argparse.Namespace) -> Path | None:

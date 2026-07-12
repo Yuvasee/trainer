@@ -86,20 +86,34 @@ back programmatically. Full call signatures in SKILL.md.
 
 - `cli.py init` — create `~/.trainer/` and seed missing `profile/goals/plan.md`
   + an empty `log.jsonl` from `templates/`; never overwrites user data.
-- `cli.py log` — append/query the event log. Required fields in **bold**,
-  others optional (still type-checked when present): `weight {**kg**}`,
-  `workout {**kind**, **duration_min**, notes}`,
-  `meal {**kcal**, **protein_g**, notes}`, `sleep {**hours**, quality}`,
-  `steps {**count**}`, `recovery {soreness, stress, notes}` (all optional but
-  log ≥ 1), `note {**text**}`. Schema in `tools/schema.py`. Path override is the
+- `cli.py log` — append/query/import the event log. Required fields in **bold**,
+  others optional (type-checked, plus range/enum-checked, when present):
+  `weight {**kg**}`,
+  `workout {**kind**, **duration_min**, notes}` (`kind` normalized to a canonical
+  vocabulary — `bike`→`cycling`, `core`/`calisthenics`→`strength`, `jog`→`run`;
+  unknown kinds warn but log),
+  `meal {**kcal**, **protein_g**, notes, estimated}` (`estimated` bool = eyeballed
+  numbers), `sleep {**hours**, quality (1–5), source}`,
+  `steps {**count**, source}`,
+  `recovery {soreness (1–5), stress (1–5), readiness (0–100), notes, source}`
+  (all optional but log ≥ 1),
+  `adherence {**status** = on-plan|over|under, notes}` (lightweight on-plan log),
+  `note {**text**}`. Schema in `tools/schema.py`. Path override is the
   parent arg `--log` (alias `--path`), **before** the subcommand, e.g.
   `python3 tools/cli.py log --log /path/log.jsonl add weight --set kg=80`.
-- `cli.py metrics` — `targets` / `trend` / `rate` / `projection` / `report`
-  (Mifflin-St Jeor BMR/TDEE, goal calories+macros, EMA trend, rate-safety
-  verdict, time-to-goal). Pure deterministic functions.
-- `cli.py report` — `rollup` (weekly summary / history compaction),
-  `nudge` (compute "what now?"), `today` (write `~/.trainer/today.md`). Degrades
-  gracefully on missing data.
+  `cli.py log import garmin <file>` ingests a Garmin CSV export into `workout`
+  (Activities.csv, real start times), `sleep`, `steps`, or `recovery(readiness)`
+  events tagged `source: "garmin"`, idempotently (day-granular types dedup on
+  `(type, date)`; workouts on exact ts). Weekly-aggregate report exports are
+  rejected with a daily-zoom re-export hint.
+- `cli.py metrics` — `targets` / `trend` / `rate` / `projection` /
+  `tdee-observed` / `report` (Mifflin-St Jeor BMR/TDEE, goal calories+macros, EMA
+  trend, rate-safety verdict, time-to-goal, and an **adaptive** TDEE from real
+  intake vs weight-trend over `--window-days`). Pure deterministic functions.
+- `cli.py report` — `rollup` (weekly summary / history compaction; flags weeks
+  with sparse meal coverage), `nudge` (compute "what now?"; leads with back-off
+  on low `readiness`), `today` (write `~/.trainer/today.md`). Degrades gracefully
+  on missing data.
 
 `routines/daily_nudge.md` defines the stubbed proactive routine (review data →
 run metrics/report → write `today.md`); no external delivery in the MVP.

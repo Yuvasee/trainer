@@ -582,6 +582,19 @@ _STRATEGY_TDEE_MULT: dict[Strategy, float] = {
     "lean_bulk": 1.10,
 }
 
+# Human-facing labels for the internal strategy enum (avoid printing the raw
+# `lean_bulk` underscore token in user text).
+_STRATEGY_LABEL: dict[Strategy, str] = {
+    "cut": "cut",
+    "recomp": "recomp",
+    "lean_bulk": "lean-bulk",
+}
+
+
+def strategy_label(strategy: Strategy) -> str:
+    """Return the human-facing label for a strategy enum value."""
+    return _STRATEGY_LABEL.get(strategy, strategy.replace("_", "-"))
+
 _SEX_ALIASES: dict[str, str] = {
     "male": "male",
     "m": "male",
@@ -1050,17 +1063,17 @@ def _cmd_tdee_observed(args: argparse.Namespace) -> int:
     text = (
         f"Observed TDEE {result.observed_tdee_kcal:.0f} kcal/day "
         f"(formula {result.formula_tdee_kcal:.0f}, {result.delta_kcal:+.0f} delta)\n"
-        f"Suggested target ({result.strategy}): "
+        f"Suggested target ({strategy_label(result.strategy)}): "
         f"{result.suggested_target_kcal:.0f} kcal/day\n"
         f"Coverage: {result.meal_days_logged}/{result.window_days_actual} "
         f"meal-logged days"
     )
     if result.bmr_floored:
         text += (
-            f"\nSafety: target raised to your BMR "
+            f"\nSafety: target held at your BMR "
             f"({result.suggested_target_kcal:.0f} kcal/day) — the "
-            f"{result.strategy} math wanted less, but eating below BMR is "
-            f"unsafe, so a faster cut isn't advisable right now."
+            f"{strategy_label(result.strategy)} math wanted less, but eating "
+            f"below BMR is unsafe, so your target was raised to BMR."
         )
     return _emit(args, asdict(result), text)
 

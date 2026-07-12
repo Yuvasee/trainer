@@ -911,6 +911,41 @@ def test_cli_tdee_observed_bmr_floor_prints_safety_note(
     assert "[BMR floor]" not in out
 
 
+def test_cli_tdee_observed_bmr_floor_note_is_strategy_neutral(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The BMR floor is strategy-agnostic (bmr_floored = suggested < bmr), so a
+    # recomp/lean-bulk user can also hit it. The Safety note must NOT hardcode
+    # cut-only wording ("faster cut") and must render the strategy label without
+    # the raw `lean_bulk` underscore token.
+    profile = tmp_path / "profile.md"
+    profile.write_text(PROFILE_TEXT, encoding="utf-8")
+    goals = tmp_path / "goals.md"
+    goals.write_text(
+        "- Target weight (kg): 82\n"
+        "- Strategy (cut / recomp / lean-bulk): lean-bulk\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "log.jsonl"
+    # Low intake (1400) while gaining weight drives observed TDEE well below the
+    # ~1780 BMR; even the 1.10 lean-bulk multiplier stays under BMR -> floored.
+    events = [_weight("2026-01-01", 80.0), _weight("2026-01-15", 80.8)]
+    events += _meal_days("2026-01-01", 12, 1400.0)
+    log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    rc = main(
+        ["--log", str(log), "--profile", str(profile), "--goals", str(goals),
+         "tdee-observed"]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Safety:" in out
+    # Pretty label, not the raw enum token.
+    assert "lean-bulk" in out
+    assert "lean_bulk" not in out
+    # No cut-only wording leaking into a lean-bulk user's note.
+    assert "faster cut" not in out
+
+
 def test_cli_tdee_observed_sparse_meals_returns_2(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

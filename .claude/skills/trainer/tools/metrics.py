@@ -35,7 +35,7 @@ from typing import Any, Literal, cast
 
 from tools.log import read_events
 from tools.paths import goals_path, profile_path
-from tools.schema import WeightEvent
+from tools.schema import MealEvent, WeightEvent
 
 Sex = Literal["male", "female"]
 Activity = Literal["sedentary", "light", "moderate", "very_active", "extra_active"]
@@ -56,9 +56,16 @@ ProjectionStatus = Literal[
     "wrong_direction",
     "no_trend",
 ]
+ObservedTdeeStatus = Literal[
+    "ok",
+    "insufficient_meal_days",
+    "insufficient_weight_trend",
+]
 
 DEFAULT_SPAN_DAYS = 10
 DEFAULT_WINDOW_DAYS = 28
+MIN_OBSERVED_TDEE_MEAL_DAYS = 10
+KCAL_PER_KG = 7700  # energy-balance constant: kcal per kg of body-mass change
 RATE_FLAT_BAND_PCT = 0.15
 PROJECTION_TOLERANCE_KG = 0.3
 _RATE_EPSILON_KG = 1e-3
@@ -125,6 +132,22 @@ class Projection:
     eta_date: date | None
     status: ProjectionStatus
     message: str
+
+
+@dataclass(frozen=True)
+class ObservedTdee:
+    status: ObservedTdeeStatus
+    message: str
+    strategy: Strategy
+    formula_tdee_kcal: float
+    observed_tdee_kcal: float | None
+    delta_kcal: float | None
+    suggested_target_kcal: float | None
+    mean_daily_kcal: float | None
+    delta_trend_kg: float | None
+    window_days_requested: int
+    window_days_actual: int | None
+    meal_days_logged: int
 
 
 @dataclass(frozen=True)
@@ -242,19 +265,11 @@ def rate_of_change(
     Measured from the EMA over a trailing ``window_days`` window. Needs at least
     7 days of span and 2 distinct logged days, else ``insufficient_data``.
     """
-    points = trend.points
-    if len(points) < 2:
+    win = _trend_window(trend, window_days)
+    if win is None:
         return _insufficient_rate(window_days)
 
-    newest = points[-1]
-    cutoff = newest.day - timedelta(days=window_days)
-    window = [p for p in points if p.day >= cutoff]
-    oldest = window[0]
-    logged_days = sum(1 for p in window if p.raw_kg is not None)
-    actual_days = (newest.day - oldest.day).days
-    if actual_days < 7 or logged_days < 2:
-        return _insufficient_rate(window_days)
-
+    oldest, newest, actual_days = win
     delta_kg = newest.ema_kg - oldest.ema_kg
     kg_per_week = delta_kg / actual_days * 7
     pct_bw_per_week = kg_per_week / newest.ema_kg * 100
@@ -321,6 +336,98 @@ def project_to_goal(
         f"On track: about {eta_weeks:.1f} weeks to target.",
         eta_weeks=eta_weeks,
         eta_date=eta_date,
+    )
+
+
+def observed_tdee(
+    meal_events: Sequence[MealEvent],
+    trend: WeightTrend,
+    *,
+    formula_tdee_kcal: float,
+    strategy: Strategy,
+    window_days: int = DEFAULT_WINDOW_DAYS,
+    min_meal_days: int = MIN_OBSERVED_TDEE_MEAL_DAYS,
+) -> ObservedTdee:
+    """Adaptive/observed TDEE reconciled from logged intake vs. the actual
+    weight trend (nutrition.md §2, §4).
+
+    ``TDEE_obs = mean(daily kcal on meal-logged days in the window) -
+    (delta_trend_kg / window_days_actual * KCAL_PER_KG)``. A *loss*
+    (``delta_trend_kg < 0``) subtracts a negative number, so it *raises*
+    TDEE_obs above mean intake — more energy was burned than eaten. A gain
+    lowers it below mean intake.
+
+    The window is anchored to the weight trend exactly like
+    :func:`rate_of_change` (trailing ``window_days``, clamped to the data span
+    via :func:`_trend_window`): needs >= 7 days of span and 2+ distinct
+    weigh-ins, else ``status="insufficient_weight_trend"``. Independently needs
+    >= ``min_meal_days`` distinct meal-logged days inside that *same* window,
+    else ``status="insufficient_meal_days"``. Either failure leaves every
+    numeric field ``None`` and sets an explanatory ``message`` — the CLI wrapper
+    turns that into ``MetricsInputError`` (exit code 2).
+    """
+    win = _trend_window(trend, window_days)
+    if win is None:
+        return ObservedTdee(
+            status="insufficient_weight_trend",
+            message=(
+                "Need a weight trend spanning >= 7 days with 2+ distinct "
+                "weigh-ins inside the window to measure observed TDEE."
+            ),
+            strategy=strategy,
+            formula_tdee_kcal=formula_tdee_kcal,
+            observed_tdee_kcal=None,
+            delta_kcal=None,
+            suggested_target_kcal=None,
+            mean_daily_kcal=None,
+            delta_trend_kg=None,
+            window_days_requested=window_days,
+            window_days_actual=None,
+            meal_days_logged=0,
+        )
+
+    oldest, newest, actual_days = win
+    daily_kcal = _daily_kcal_totals(meal_events, start=oldest.day, end=newest.day)
+    meal_days_logged = len(daily_kcal)
+    if meal_days_logged < min_meal_days:
+        return ObservedTdee(
+            status="insufficient_meal_days",
+            message=(
+                f"Need >= {min_meal_days} meal-logged days in the "
+                f"{actual_days}-day window, got {meal_days_logged}."
+            ),
+            strategy=strategy,
+            formula_tdee_kcal=formula_tdee_kcal,
+            observed_tdee_kcal=None,
+            delta_kcal=None,
+            suggested_target_kcal=None,
+            mean_daily_kcal=None,
+            delta_trend_kg=None,
+            window_days_requested=window_days,
+            window_days_actual=actual_days,
+            meal_days_logged=meal_days_logged,
+        )
+
+    mean_daily_kcal = sum(daily_kcal.values()) / meal_days_logged
+    delta_trend_kg = newest.ema_kg - oldest.ema_kg
+    observed = mean_daily_kcal - (delta_trend_kg / actual_days * KCAL_PER_KG)
+    suggested_target = observed * _STRATEGY_TDEE_MULT[strategy]
+    return ObservedTdee(
+        status="ok",
+        message=(
+            f"Observed TDEE ~{observed:.0f} kcal/day from {meal_days_logged} "
+            f"meal-logged days over {actual_days}d."
+        ),
+        strategy=strategy,
+        formula_tdee_kcal=formula_tdee_kcal,
+        observed_tdee_kcal=observed,
+        delta_kcal=observed - formula_tdee_kcal,
+        suggested_target_kcal=suggested_target,
+        mean_daily_kcal=mean_daily_kcal,
+        delta_trend_kg=delta_trend_kg,
+        window_days_requested=window_days,
+        window_days_actual=actual_days,
+        meal_days_logged=meal_days_logged,
     )
 
 
@@ -432,6 +539,7 @@ def main(argv: list[str] | None = None) -> int:
         ("rate", _cmd_rate),
         ("projection", _cmd_projection),
         ("report", _cmd_report),
+        ("tdee-observed", _cmd_tdee_observed),
     ):
         sub.add_parser(name).set_defaults(func=func)
 
@@ -501,6 +609,49 @@ _STRATEGY_ALIASES: dict[str, str] = {
 # ---------------------------------------------------------------------------
 # Internals — trend math
 # ---------------------------------------------------------------------------
+
+
+def _trend_window(
+    trend: WeightTrend, window_days: int
+) -> tuple[TrendPoint, TrendPoint, int] | None:
+    """Trailing ``window_days`` slice of ``trend``, clamped to available data.
+
+    Shared by :func:`rate_of_change` and :func:`observed_tdee`: both need "the
+    oldest and newest EMA point inside a trailing window" and the same
+    minimum-data bar (>= 7 days of span, 2+ distinct logged days). Returns
+    ``(oldest, newest, actual_days)`` or ``None`` when that bar isn't met.
+    """
+    points = trend.points
+    if len(points) < 2:
+        return None
+    newest = points[-1]
+    cutoff = newest.day - timedelta(days=window_days)
+    window = [p for p in points if p.day >= cutoff]
+    oldest = window[0]
+    logged_days = sum(1 for p in window if p.raw_kg is not None)
+    actual_days = (newest.day - oldest.day).days
+    if actual_days < 7 or logged_days < 2:
+        return None
+    return oldest, newest, actual_days
+
+
+def _daily_kcal_totals(
+    events: Sequence[MealEvent], *, start: date, end: date
+) -> dict[date, float]:
+    """Sum meal ``kcal`` per calendar day within ``[start, end]`` (inclusive).
+
+    Unlike :func:`_bucket_by_day` (which *averages* same-day weigh-ins, since
+    they're repeated measurements of one quantity), meals on the same day are
+    additive, so same-day kcal is summed. ``estimated`` meals are included
+    identically to measured ones — eyeballed intake is still a real data point
+    about what was eaten.
+    """
+    totals: dict[date, float] = defaultdict(float)
+    for ev in events:
+        day = date.fromisoformat(ev["ts"][:10])
+        if start <= day <= end:
+            totals[day] += ev["kcal"]
+    return dict(totals)
 
 
 def _bucket_by_day(events: Sequence[WeightEvent]) -> dict[date, float]:
@@ -732,6 +883,11 @@ def _read_weight_events(args: argparse.Namespace) -> list[WeightEvent]:
     return [cast(WeightEvent, ev) for ev in events]
 
 
+def _read_meal_events(args: argparse.Namespace) -> list[MealEvent]:
+    events = read_events(path=_opt_path(args.log), types="meal")
+    return [cast(MealEvent, ev) for ev in events]
+
+
 def _opt_path(value: str | None) -> Path | None:
     return Path(value) if value else None
 
@@ -853,6 +1009,39 @@ def _cmd_report(args: argparse.Namespace) -> int:
         + (f" | projection {proj.status}" if proj is not None else "")
     )
     return _emit(args, payload, text)
+
+
+def _cmd_tdee_observed(args: argparse.Namespace) -> int:
+    profile = _resolve_profile(args)
+    goals = _resolve_goals(args)
+    weight_kg = _resolve_current_weight(args, profile)
+    bt = compute_bmr_tdee(
+        weight_kg=weight_kg,
+        height_cm=profile.height_cm,
+        age=profile.age,
+        sex=profile.sex,
+        activity=profile.activity,
+    )
+    trend = weight_trend(_read_weight_events(args), span_days=args.span_days)
+    result = observed_tdee(
+        _read_meal_events(args),
+        trend,
+        formula_tdee_kcal=bt.tdee,
+        strategy=goals.strategy,
+        window_days=args.window_days,
+    )
+    if result.status != "ok":
+        raise MetricsInputError(result.message)
+
+    text = (
+        f"Observed TDEE {result.observed_tdee_kcal:.0f} kcal/day "
+        f"(formula {result.formula_tdee_kcal:.0f}, {result.delta_kcal:+.0f} delta)\n"
+        f"Suggested target ({result.strategy}): "
+        f"{result.suggested_target_kcal:.0f} kcal/day\n"
+        f"Coverage: {result.meal_days_logged}/{result.window_days_actual} "
+        f"meal-logged days"
+    )
+    return _emit(args, asdict(result), text)
 
 
 if __name__ == "__main__":

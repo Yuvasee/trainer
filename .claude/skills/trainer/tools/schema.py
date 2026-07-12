@@ -32,6 +32,21 @@ EventType = Literal[
 
 EVENT_TYPES: tuple[EventType, ...] = get_args(EventType)
 
+# Canonical workout kinds and the aliases we fold into them. This is the single
+# source of truth for workout vocabulary; writers normalize against it at log
+# time and readers may normalize historical rows at read time. Matching is
+# case-insensitive (see ``normalize_kind``); unknown kinds are accepted as-is.
+CANONICAL_KINDS: frozenset[str] = frozenset(
+    {"strength", "run", "cycling", "yoga", "swim", "mobility", "dance"}
+)
+
+WORKOUT_KIND_ALIASES: dict[str, str] = {
+    "bike": "cycling",
+    "calisthenics": "strength",
+    "core": "strength",
+    "jog": "run",
+}
+
 
 class BaseEvent(TypedDict):
     """Common envelope shared by every logged event."""
@@ -162,6 +177,22 @@ def new_event(etype: EventType, ts: str | None = None, **fields: Any) -> Event:
         **fields,
     }
     return validate_event(payload)
+
+
+def normalize_kind(raw: str) -> tuple[str, bool]:
+    """Fold a workout ``kind`` to its canonical form.
+
+    Matching is case-insensitive and ignores surrounding whitespace. Returns
+    ``(canonical_kind, True)`` when ``raw`` is a known alias or canonical kind,
+    and ``(raw, False)`` — the original string, untouched — when it is unknown.
+    Pure and silent: callers decide whether an unknown kind deserves a warning.
+    """
+    key = raw.strip().lower()
+    if key in WORKOUT_KIND_ALIASES:
+        return WORKOUT_KIND_ALIASES[key], True
+    if key in CANONICAL_KINDS:
+        return key, True
+    return raw, False
 
 
 # ---------------------------------------------------------------------------

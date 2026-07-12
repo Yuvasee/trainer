@@ -26,11 +26,13 @@ from typing import Any, Literal, cast
 
 from tools.paths import ensure_home, log_path
 from tools.schema import (
+    CANONICAL_KINDS,
     EVENT_TYPES,
     Event,
     EventType,
     SchemaError,
     new_event,
+    normalize_kind,
     validate_event,
 )
 
@@ -220,6 +222,19 @@ def _cmd_add(args: argparse.Namespace) -> int:
             print(f"error: --set expects KEY=VALUE, got {item!r}", file=sys.stderr)
             return 2
         fields[key] = _coerce(raw)
+
+    # Normalize workout kind to canonical vocabulary before validation/append.
+    if args.type == "workout" and isinstance(fields.get("kind"), str):
+        normalized, known = normalize_kind(fields["kind"])
+        if not known:
+            print(
+                f"warning: unknown workout kind {fields['kind']!r}; "
+                f"logging as-is (canonical kinds: "
+                f"{', '.join(sorted(CANONICAL_KINDS))})",
+                file=sys.stderr,
+            )
+        fields["kind"] = normalized
+
     event = log_event(
         cast(EventType, args.type), ts=args.ts, path=_path_arg(args), **fields
     )

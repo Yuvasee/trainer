@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from tools.schema import EVENT_TYPES, SchemaError, new_event, validate_event
+from tools.schema import (
+    CANONICAL_KINDS,
+    EVENT_TYPES,
+    SchemaError,
+    new_event,
+    normalize_kind,
+    validate_event,
+)
 
 
 def test_event_types_cover_plan() -> None:
@@ -352,3 +359,26 @@ def test_new_optional_fields_still_reject_unknowns() -> None:
                 "device": "watch",
             }
         )
+
+
+def test_normalize_kind_rewrites_aliases() -> None:
+    assert normalize_kind("bike") == ("cycling", True)
+    assert normalize_kind("calisthenics") == ("strength", True)
+    assert normalize_kind("core") == ("strength", True)
+    assert normalize_kind("jog") == ("run", True)
+
+
+def test_normalize_kind_canonical_passthrough() -> None:
+    for kind in CANONICAL_KINDS:
+        assert normalize_kind(kind) == (kind, True)
+
+
+def test_normalize_kind_is_case_insensitive_and_trims() -> None:
+    assert normalize_kind("Bike") == ("cycling", True)
+    assert normalize_kind("RUN") == ("run", True)
+    assert normalize_kind("  Jog ") == ("run", True)
+
+
+def test_normalize_kind_unknown_returns_original_unchanged() -> None:
+    assert normalize_kind("crossfit") == ("crossfit", False)
+    assert normalize_kind("HIIT") == ("HIIT", False)  # original case preserved

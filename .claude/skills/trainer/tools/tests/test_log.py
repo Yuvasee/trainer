@@ -18,6 +18,7 @@ from tools.log import (
     append_event,
     iter_events,
     log_event,
+    main,
     read_events,
     resolve_log_path,
 )
@@ -183,3 +184,56 @@ def test_resolve_log_path_precedence(
     assert resolve_log_path() == tmp_path / "env.jsonl"
     monkeypatch.delenv(ENV_VAR, raising=False)
     assert resolve_log_path() == home / "log.jsonl"
+
+
+def _add_workout(log: Path, kind: str) -> int:
+    return main(
+        ["--log", str(log), "add", "workout",
+         "--set", f"kind={kind}", "--set", "duration_min=30"]
+    )
+
+
+def test_cli_normalizes_workout_alias(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    assert _add_workout(log, "bike") == 0
+    kinds = [e["kind"] for e in read_events(log)]  # type: ignore[typeddict-item]
+    assert kinds == ["cycling"]
+
+
+def test_cli_canonical_kind_passthrough(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    assert _add_workout(log, "strength") == 0
+    kinds = [e["kind"] for e in read_events(log)]  # type: ignore[typeddict-item]
+    assert kinds == ["strength"]
+
+
+def test_cli_unknown_kind_warns_but_appends(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = tmp_path / "log.jsonl"
+    assert _add_workout(log, "crossfit") == 0
+    err = capsys.readouterr().err
+    assert "warning" in err and "crossfit" in err
+    kinds = [e["kind"] for e in read_events(log)]  # type: ignore[typeddict-item]
+    assert kinds == ["crossfit"]  # appended unchanged
+
+
+def test_cli_kind_normalization_is_case_insensitive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = tmp_path / "log.jsonl"
+    assert _add_workout(log, "Bike") == 0
+    assert "warning" not in capsys.readouterr().err
+    kinds = [e["kind"] for e in read_events(log)]  # type: ignore[typeddict-item]
+    assert kinds == ["cycling"]
+
+
+def test_cli_non_workout_event_untouched(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = tmp_path / "log.jsonl"
+    rc = main(["--log", str(log), "add", "note", "--set", "text=hello"])
+    assert rc == 0
+    assert "warning" not in capsys.readouterr().err
+    events = read_events(log)
+    assert events[0]["type"] == "note"

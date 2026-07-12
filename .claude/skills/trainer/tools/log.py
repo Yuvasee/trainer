@@ -273,15 +273,28 @@ def _cmd_import(args: argparse.Namespace) -> int:
         return 2
 
     log = _path_arg(args)
-    existing = _existing_type_date_keys(read_events(path=log))
+    existing_events = read_events(path=log)
+    existing = _existing_type_date_keys(existing_events)
+    readiness_dates = _existing_recovery_readiness_dates(existing_events)
     imported = skipped = 0
     for ev in parsed:
-        key = (ev["type"], ev["ts"][:10])
-        if key in existing:
+        day = ev["ts"][:10]
+        etype = ev["type"]
+        if etype == "recovery" and ev.get("readiness") is not None:
+            # Field-aware dedup: a same-day manual recovery row without a
+            # readiness value (e.g. soreness-only) must not block the Garmin
+            # readiness row from a separate import — only skip once a
+            # readiness value for that day is already on record.
+            if day in readiness_dates:
+                skipped += 1
+                continue
+        elif (etype, day) in existing:
             skipped += 1
             continue
         append_event(ev, path=log)  # re-validated on the append path
-        existing.add(key)
+        existing.add((etype, day))
+        if etype == "recovery" and ev.get("readiness") is not None:
+            readiness_dates.add(day)
         imported += 1
     print(f"imported {imported}, skipped {skipped}")
     return 0
@@ -290,6 +303,20 @@ def _cmd_import(args: argparse.Namespace) -> int:
 def _existing_type_date_keys(events: Iterable[Event]) -> set[tuple[str, str]]:
     """Set of ``(type, YYYY-MM-DD)`` already present, for idempotent import dedup."""
     return {(ev["type"], ev["ts"][:10]) for ev in events}
+
+
+def _existing_recovery_readiness_dates(events: Iterable[Event]) -> set[str]:
+    """Days that already carry a recovery event with a ``readiness`` value.
+
+    Used to field-aware-dedup Garmin readiness imports: a same-day manual
+    recovery event that only logged e.g. soreness must not shadow an
+    incoming readiness row (see :func:`_cmd_import`).
+    """
+    return {
+        ev["ts"][:10]
+        for ev in events
+        if ev["type"] == "recovery" and ev.get("readiness") is not None  # type: ignore[typeddict-item]
+    }
 
 
 def _path_arg(args: argparse.Namespace) -> Path | None:

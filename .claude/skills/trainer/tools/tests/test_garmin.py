@@ -233,6 +233,44 @@ def test_dedup_blocks_manual_same_day_any_source(
     assert day_0708 == [manual]  # the manual event, not the garmin one
 
 
+def test_readiness_import_not_blocked_by_manual_soreness_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A manual same-day recovery log that only carries soreness (no readiness)
+    # must not shadow an incoming Garmin readiness row for that day — the
+    # plain (type, date) dedup would otherwise silently drop real data.
+    log = tmp_path / "log.jsonl"
+    manual = append_event(
+        new_event("recovery", ts="2026-07-08T08:00:00", soreness=3), log
+    )
+    rc = _import(log, _readiness_csv(tmp_path / "readiness.csv"))
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "imported 2, skipped 0"
+    recovery_events = read_events(log, types="recovery")
+    assert len(recovery_events) == 3  # manual soreness-only + 2 garmin readiness
+    assert manual in recovery_events
+    day_0708 = [ev for ev in recovery_events if ev["ts"][:10] == "2026-07-08"]
+    assert len(day_0708) == 2  # both the manual soreness row and garmin readiness
+    assert any(ev.get("readiness") == 71 for ev in day_0708)  # type: ignore[typeddict-item]
+    assert any("readiness" not in ev for ev in day_0708)
+
+
+def test_readiness_reimport_after_manual_soreness_is_idempotent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = tmp_path / "log.jsonl"
+    append_event(new_event("recovery", ts="2026-07-08T08:00:00", soreness=3), log)
+    readiness_csv = _readiness_csv(tmp_path / "readiness.csv")
+    assert _import(log, readiness_csv) == 0
+    capsys.readouterr()
+    before = log.read_bytes()
+    # Re-importing the same Garmin file must now be a no-op: readiness for
+    # both days is already on record.
+    assert _import(log, readiness_csv) == 0
+    assert capsys.readouterr().out.strip() == "imported 0, skipped 2"
+    assert log.read_bytes() == before
+
+
 def test_import_bad_file_writes_nothing(tmp_path: Path) -> None:
     log = tmp_path / "log.jsonl"
     append_event(new_event("note", ts="2026-07-01T07:00:00", text="ok"), log)

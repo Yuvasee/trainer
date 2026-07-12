@@ -13,3 +13,5 @@ venv/
 
 # Durable user state lives in ~/.trainer/ (override $TRAINER_HOME), never in the
 # repo — the package ships data-free and seeds the home from templates/ on init.
+_sessions/
+.samocode

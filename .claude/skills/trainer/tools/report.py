@@ -810,10 +810,10 @@ def _render_recent(week: WeeklyRollup | None) -> str:
     ready = week.recovery.latest_readiness
     ready_str = f" · readiness {ready}/100" if ready is not None else ""
     avg = (
-        f"- Avg: {_fmt(week.meals.avg_kcal_per_logged_day, '0')} kcal/"
-        f"{_fmt(week.meals.avg_protein_per_logged_day, '0')} g protein · "
-        f"sleep {_fmt(week.sleep.avg_hours, '1')} h · "
-        f"steps {_fmt(week.steps.avg_steps, '0')}{ready_str}"
+        f"- Avg: {_fmt(week.meals.avg_kcal_per_logged_day, '.0f')} kcal/"
+        f"{_fmt(week.meals.avg_protein_per_logged_day, '.0f')} g protein · "
+        f"sleep {_fmt(week.sleep.avg_hours, '.1f')} h · "
+        f"steps {_fmt(week.steps.avg_steps, '.0f')}{ready_str}"
     )
     return "\n".join([header, logged, avg])
 
@@ -822,13 +822,15 @@ def _rollup_row(w: WeeklyRollup) -> str:
     delta = w.weight.ema_delta_kg
     wt = _fmt(delta, "+.1f") if delta is not None else "—"
     nutr = f"{w.nutrition_coverage_days}{'!' if w.nutrition_sparse else ''}"
+    soreness = _fmt(w.recovery.avg_soreness, ".1f")
+    stress = _fmt(w.recovery.avg_stress, ".1f")
     return (
         f"| {w.week_start}{'*' if w.partial else ''} | {wt} | "
-        f"{_fmt(w.meals.avg_kcal_per_logged_day, '0')} | "
-        f"{_fmt(w.meals.avg_protein_per_logged_day, '0')} | "
+        f"{_fmt(w.meals.avg_kcal_per_logged_day, '.0f')} | "
+        f"{_fmt(w.meals.avg_protein_per_logged_day, '.0f')} | "
         f"{w.workouts.count}({w.workouts.total_minutes:.0f}) | "
-        f"{_fmt(w.sleep.avg_hours, '1')} | {_fmt(w.steps.avg_steps, '0')} | "
-        f"{_fmt(w.recovery.avg_soreness, '1')}/{_fmt(w.recovery.avg_stress, '1')} | "
+        f"{_fmt(w.sleep.avg_hours, '.1f')} | {_fmt(w.steps.avg_steps, '.0f')} | "
+        f"{soreness}/{stress} | "
         f"{nutr} |"
     )
 

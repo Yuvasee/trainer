@@ -479,6 +479,46 @@ def test_render_rollups_table(tmp_path: Path) -> None:
         assert str(week.week_start) in text
 
 
+def test_render_rollups_rounds_averages_no_long_float_tails(
+    tmp_path: Path,
+) -> None:
+    # kcal/protein/sleep/steps values chosen to produce a repeating decimal
+    # mean, so unrounded display (the `'0'`/`'1'` width-spec bug) would show a
+    # long float tail like "1833.3333333333333" instead of a rounded value.
+    week_start = _week_start_for(TODAY)
+    events = [
+        _ev("meal", week_start, kcal=1000.0, protein_g=100.0),
+        _ev("meal", week_start + timedelta(days=1), kcal=2000.0, protein_g=150.0),
+        _ev("meal", week_start + timedelta(days=2), kcal=2500.0, protein_g=175.0),
+        _ev("sleep", week_start, hours=7.1),
+        _ev("sleep", week_start + timedelta(days=1), hours=7.2),
+        _ev("sleep", week_start + timedelta(days=2), hours=7.35),
+    ]
+    path = _write_log(tmp_path, events)
+    summary = weekly_rollups(path, weeks=1, today=week_start + timedelta(days=6))
+    week = summary.weeks[0]
+    # Unrounded sanity check: these really are repeating/long decimals.
+    assert week.meals.avg_kcal_per_logged_day is not None
+    assert len(repr(week.meals.avg_kcal_per_logged_day)) > 6
+    text = render_rollups(summary)
+    assert "1833" in text  # (1000+2000+2500)/3 rounded to nearest int
+    assert "1833.3" not in text
+    assert "7.2" in text  # (7.1+7.2+7.35)/3 = 7.2166... rounded to 1 decimal
+    assert "7.21666" not in text
+    for line in text.splitlines():
+        for cell in line.strip("|").split("|"):
+            cell = cell.strip()
+            if "." in cell:
+                frac = cell.split(".", 1)[1].rstrip("!*")
+                assert frac.isdigit() and len(frac) <= 1, (
+                    f"unrounded float tail in rollup cell: {cell!r}"
+                )
+
+
+def _week_start_for(day: date) -> date:
+    return day - timedelta(days=day.weekday())
+
+
 def test_write_today_overwrites(tmp_path: Path) -> None:
     out = tmp_path / "today.md"
     n1 = build_nudge(

@@ -626,8 +626,12 @@ def _workout_summary(events: Sequence[Event]) -> WorkoutSummary:
 
 
 def _sleep_summary(events: Sequence[Event]) -> SleepSummary:
+    # `hours` is required on sleep events, but `quality` is optional (Garmin
+    # imports and lightweight manual logs omit it), so read it defensively and
+    # average only the values actually present. _mean([]) is None, so a
+    # quality-less week degrades to "no data" rather than crashing on KeyError.
     hours = [float(ev["hours"]) for ev in events]  # type: ignore[typeddict-item]
-    quality = [float(ev["quality"]) for ev in events]  # type: ignore[typeddict-item]
+    quality = [float(q) for ev in events if (q := ev.get("quality")) is not None]
     return SleepSummary(
         logged_nights=len(events),
         avg_hours=_mean(hours),

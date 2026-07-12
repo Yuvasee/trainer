@@ -142,6 +142,48 @@ def test_summarize_week_sleep_steps_recovery_averages() -> None:
     assert r.recovery.avg_stress == 2.0
 
 
+def test_summarize_week_sleep_without_quality_does_not_crash(
+    tmp_path: Path,
+) -> None:
+    # `quality` is optional on sleep events (Garmin imports and lightweight
+    # manual logs omit it), so a real week mixes quality-bearing and
+    # quality-less nights. _sleep_summary must average only present qualities
+    # and never KeyError on a missing field through the full report path.
+    events = [
+        _ev("sleep", WEEK_START, hours=8.0, quality=4),  # with quality
+        _ev("sleep", WEEK_START + timedelta(days=1), hours=6.0, source="garmin"),
+    ]
+    sleep = summarize_week(events, week_start=WEEK_START, today=TODAY).sleep
+    assert sleep.logged_nights == 2
+    assert sleep.avg_hours == 7.0  # both nights averaged
+    assert sleep.avg_quality == 4.0  # only the one present quality value
+
+    # A week with no qualities at all keeps avg_quality None (not 0/crash).
+    none_events = [_ev("sleep", WEEK_START, hours=7.5, source="garmin")]
+    sleep_none = summarize_week(none_events, week_start=WEEK_START, today=TODAY).sleep
+    assert sleep_none.avg_hours == 7.5
+    assert sleep_none.avg_quality is None
+
+    # And the full rollup + nudge paths must not crash on quality-less sleep.
+    this_week_start = TODAY - timedelta(days=TODAY.weekday())
+    recent_events = [
+        _ev("sleep", this_week_start, hours=8.0, quality=4),
+        _ev("sleep", this_week_start + timedelta(days=1), hours=6.0, source="garmin"),
+    ]
+    path = _write_log(tmp_path, recent_events)
+    summary = weekly_rollups(path, weeks=1, today=TODAY)
+    week_sleep = summary.weeks[-1].sleep
+    assert week_sleep.avg_hours == 7.0
+    assert week_sleep.avg_quality == 4.0
+    nudge = load_and_build_nudge(
+        log_path=path,
+        profile_path=tmp_path / "nope.md",
+        goals_path=tmp_path / "nope2.md",
+        today=TODAY,
+    )
+    assert isinstance(nudge, DailyNudge)
+
+
 def test_summarize_week_weight_uses_trend_ema() -> None:
     events = [
         _ev("weight", WEEK_START, kg=80.0),

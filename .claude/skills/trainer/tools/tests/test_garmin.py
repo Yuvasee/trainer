@@ -160,6 +160,88 @@ def test_bad_duration_raises(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Real-export formats (fixtures sanitized from actual Garmin Connect exports,
+# 2026-07-12: BOM, unnamed steps date column, MM/DD/YYYY, "6h 29min", "--",
+# weekly-aggregate report shapes, Activities.csv)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_steps_real_format_bom_unnamed_date_us_dates(tmp_path: Path) -> None:
+    # Header row is literally ",Actual" behind a UTF-8 BOM; dates MM/DD/YYYY.
+    csv_path = tmp_path / "steps.csv"
+    csv_path.write_bytes("﻿,Actual\n07/06/2026,7788\n07/07/2026,10345\n".encode())
+    events = parse_garmin_export(csv_path)
+    assert [ev["ts"] for ev in events] == [
+        "2026-07-06T12:00:00",
+        "2026-07-07T12:00:00",
+    ]
+    assert events[0]["count"] == 7788  # type: ignore[typeddict-item]
+
+
+def test_parse_steps_weekly_totals_rejected(tmp_path: Path) -> None:
+    # 1-year report zoom exports weekly totals: same columns, 7-day spacing.
+    csv_path = tmp_path / "steps.csv"
+    csv_path.write_bytes(
+        "﻿,Actual\n06/22/2026,40137\n06/29/2026,44749\n07/06/2026,51612\n".encode()
+    )
+    with pytest.raises(GarminParseError, match="weekly-totals"):
+        parse_garmin_export(csv_path)
+
+
+def test_parse_sleep_weekly_aggregate_rejected(tmp_path: Path) -> None:
+    # Real 1-year sleep report: Avg columns + week-range date labels.
+    csv_path = tmp_path / "sleep.csv"
+    csv_path.write_bytes(
+        "﻿Date,Avg Score,Avg Quality,Avg Duration,Avg Bedtime,Avg Wake Time\n"
+        "Jul 6-12,73,Fair,6h 29min,1:15 AM,8:01 AM\n".encode()
+    )
+    with pytest.raises(GarminParseError, match="[Aa]ggregate"):
+        parse_garmin_export(csv_path)
+
+
+def test_parse_sleep_min_suffix_duration(tmp_path: Path) -> None:
+    # Real exports write "6h 29min", not "6h 29m".
+    csv_path = _write(tmp_path / "sleep.csv", "Date,Total Sleep\n2026-07-08,6h 29min\n")
+    events = parse_garmin_export(csv_path)
+    assert events[0]["hours"] == round(6 + 29 / 60, 2)  # type: ignore[typeddict-item]
+
+
+def _activities_csv(path: Path) -> Path:
+    # Column subset + value shapes taken from a real Activities.csv (BOM,
+    # datetime start, H:MM:SS duration, "--" for missing).
+    path.write_bytes(
+        "﻿Activity Type,Date,Favorite,Title,Distance,Calories,Time,Avg HR\n"
+        'Cycling,2026-07-12 09:12:08,false,"Cycling","4.72","184","00:20:27","116"\n'
+        'Cycling,2026-07-12 18:03:11,false,"Cycling","4.80","190","00:21:02","118"\n'
+        'Running,2026-07-10 07:30:00,false,"Morning Run","5.01","390",'
+        '"00:30:15","--"\n'
+        'Yoga,2026-07-09 19:00:00,false,"Yoga","--","150","01:28:00","95"\n'.encode()
+    )
+    return path
+
+
+def test_parse_activities_maps_workouts(tmp_path: Path) -> None:
+    events = parse_garmin_export(_activities_csv(tmp_path / "Activities.csv"))
+    assert [ev["type"] for ev in events] == ["workout"] * 4
+    first = events[0]
+    assert first["ts"] == "2026-07-12T09:12:08"  # real start time, not noon
+    assert first["kind"] == "cycling"  # type: ignore[typeddict-item]
+    assert first["duration_min"] == 20.45  # type: ignore[typeddict-item]
+    kinds = [ev["kind"] for ev in events]  # type: ignore[typeddict-item]
+    assert kinds == ["cycling", "cycling", "run", "yoga"]  # Running -> run
+    assert events[3]["duration_min"] == 88.0  # type: ignore[typeddict-item]
+
+
+def test_parse_activities_missing_duration_raises(tmp_path: Path) -> None:
+    csv_path = tmp_path / "Activities.csv"
+    csv_path.write_bytes(
+        "﻿Activity Type,Date,Time\nCycling,2026-07-12 09:12:08,--\n".encode()
+    )
+    with pytest.raises(GarminParseError, match="duration"):
+        parse_garmin_export(csv_path)
+
+
+# ---------------------------------------------------------------------------
 # CLI import tests (idempotency + append-only)
 # ---------------------------------------------------------------------------
 
@@ -286,3 +368,48 @@ def test_import_missing_file_returns_2(
     log = tmp_path / "log.jsonl"
     assert _import(log, tmp_path / "nope.csv") == 2
     assert "error:" in capsys.readouterr().err
+
+
+def test_import_activities_keeps_two_same_day_workouts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Two rides on 07-12 (bike commute) must BOTH import: workout dedup is
+    # exact-ts, not per-day.
+    log = tmp_path / "log.jsonl"
+    log.touch()
+    activities = _activities_csv(tmp_path / "Activities.csv")
+    assert _import(log, activities) == 0
+    assert capsys.readouterr().out.strip() == "imported 4, skipped 0"
+    days = [ev["ts"][:10] for ev in read_events(path=log)]
+    assert days.count("2026-07-12") == 2
+
+
+def test_import_activities_reimport_is_noop(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = tmp_path / "log.jsonl"
+    log.touch()
+    activities = _activities_csv(tmp_path / "Activities.csv")
+    assert _import(log, activities) == 0
+    capsys.readouterr()
+    before = log.read_bytes()
+    assert _import(log, activities) == 0
+    assert capsys.readouterr().out.strip() == "imported 0, skipped 4"
+    assert log.read_bytes() == before
+
+
+def test_import_activities_not_blocked_by_manual_same_day_workout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A manually logged same-day workout has a different ts, so the Garmin
+    # rows still import (documented behavior: no fuzzy manual-vs-device dedup).
+    log = tmp_path / "log.jsonl"
+    append_event(
+        new_event(
+            "workout", ts="2026-07-12T21:00:00", kind="strength", duration_min=40
+        ),
+        log,
+    )
+    activities = _activities_csv(tmp_path / "Activities.csv")
+    assert _import(log, activities) == 0
+    assert capsys.readouterr().out.strip() == "imported 4, skipped 0"

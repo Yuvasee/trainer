@@ -51,6 +51,17 @@ WORKOUT_KIND_ALIASES: dict[str, str] = {
     "calisthenics": "strength",
     "core": "strength",
     "jog": "run",
+    # Garmin Connect activity types (verified against a real Activities.csv
+    # export, 2026-07-12) fold onto the same canonical kinds.
+    "running": "run",
+    "trail running": "run",
+    "treadmill running": "run",
+    "indoor cycling": "cycling",
+    "road cycling": "cycling",
+    "strength training": "strength",
+    "swimming": "swim",
+    "lap swimming": "swim",
+    "open water swimming": "swim",
 }
 
 
@@ -69,6 +80,7 @@ class WorkoutEvent(BaseEvent):
     kind: str  # e.g. "strength", "run", "mobility"
     duration_min: float
     notes: NotRequired[str]
+    source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
 
 
 class MealEvent(BaseEvent):
@@ -297,7 +309,7 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
     ),
     "workout": _FieldSpec(
         required={"kind": str, "duration_min": float},
-        optional={"notes": str},
+        optional={"notes": str, "source": str},
         constraints={"duration_min": _non_negative},
     ),
     "meal": _FieldSpec(

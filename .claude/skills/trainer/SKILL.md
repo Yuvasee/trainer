@@ -101,9 +101,13 @@ Example: `python3 tools/cli.py log add weight --set kg=82.4`
 Custom file: `python3 tools/cli.py log --log /path/log.jsonl add sleep --set hours=7`
 
 **Garmin import.** `python3 tools/cli.py log import garmin FILE` ingests a Garmin
-Connect CSV export into `sleep`/`steps`/`recovery(readiness)` events tagged
-`source: "garmin"`. It's idempotent (skips any `(type, date)` already logged) and
-prints imported/skipped counts, so re-running is safe.
+Connect CSV export into `workout` (Activities.csv), `sleep`, `steps`, or
+`recovery(readiness)` events tagged `source: "garmin"`. Idempotent and safe to
+re-run: day-granular types dedup on `(type, date)`, workouts on exact start time
+(two same-day sessions both import). Watch for double-counting when a session was
+ALSO logged manually — prefer one source per data type. Weekly-aggregate report
+exports (1-year zoom) are rejected with a re-export hint; ask for a daily-zoom
+(7-day view) export.
 
 ### `cli.py metrics` — all the numbers (Mifflin-St Jeor, EMA, rate, projection)
 Reads `~/.trainer/log.jsonl` + `profile.md` + `goals.md`. Subcommands:

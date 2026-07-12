@@ -101,9 +101,11 @@ back programmatically. Full call signatures in SKILL.md.
   `note {**text**}`. Schema in `tools/schema.py`. Path override is the
   parent arg `--log` (alias `--path`), **before** the subcommand, e.g.
   `python3 tools/cli.py log --log /path/log.jsonl add weight --set kg=80`.
-  `cli.py log import garmin <file>` ingests a Garmin CSV export into
-  `sleep`/`steps`/`recovery(readiness)` events tagged `source: "garmin"`,
-  idempotently (skips already-logged `(type, date)` days).
+  `cli.py log import garmin <file>` ingests a Garmin CSV export into `workout`
+  (Activities.csv, real start times), `sleep`, `steps`, or `recovery(readiness)`
+  events tagged `source: "garmin"`, idempotently (day-granular types dedup on
+  `(type, date)`; workouts on exact ts). Weekly-aggregate report exports are
+  rejected with a daily-zoom re-export hint.
 - `cli.py metrics` — `targets` / `trend` / `rate` / `projection` /
   `tdee-observed` / `report` (Mifflin-St Jeor BMR/TDEE, goal calories+macros, EMA
   trend, rate-safety verdict, time-to-goal, and an **adaptive** TDEE from real

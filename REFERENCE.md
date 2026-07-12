@@ -132,18 +132,24 @@ python3 tools/cli.py log add weight   --set kg=82 --ts 2026-06-08T07:00:00   # b
 python3 tools/cli.py log list --type weight --since 2026-06-01 --until 2026-06-09
 ```
 
-**`import garmin FILE`** — ingest a Garmin Connect CSV export into `sleep`
-(`hours`, `quality` if a sleep score is present), `steps` (`count`), and
-`recovery` (`readiness`) events tagged `source: "garmin"`. Idempotent: any
-`(type, date)` already in the log (from *any* source) is skipped, so re-running
-is a no-op; imported/skipped counts are printed. An unrecognized-header or
-invalid export fails loudly (exit 2) and writes nothing (all-or-nothing).
+**`import garmin FILE`** — ingest a Garmin Connect CSV export into `workout`
+(Activities.csv: kind + duration + real start time), `sleep` (`hours`,
+`quality` if a sleep score is present), `steps` (`count`), and `recovery`
+(`readiness`) events tagged `source: "garmin"`. Idempotent: day-granular types
+skip any `(type, date)` already in the log (from *any* source); workouts skip
+on exact `(type, ts)` — two same-day sessions (e.g. a two-leg bike commute)
+both import, but a *manually* logged twin of a Garmin activity is **not**
+detected (different ts). An unrecognized-header or invalid export fails loudly
+(exit 2) and writes nothing (all-or-nothing).
 ```bash
-python3 tools/cli.py log import garmin ~/Downloads/garmin-sleep.csv
+python3 tools/cli.py log import garmin ~/Downloads/Activities.csv
 ```
-> The CSV column→field mapping (`tools/garmin.py`, `_GARMIN_METRICS`) is against
-> Garmin's *documented* headers; if a real export differs, correct that one
-> table.
+> Verified against real exports (2026-07-12): Activities.csv and the Steps
+> report import; **Reports-page exports at a 1-year zoom are weekly
+> aggregates** (`Avg *` sleep columns; steps rows 7 days apart) and are
+> rejected with a hint to re-export at a daily zoom (7-day view). Daily-zoom
+> sleep and readiness headers remain unverified — if a real export differs,
+> correct the one mapping table in `tools/garmin.py` (`_GARMIN_METRICS`).
 
 ### 3.2 `metrics` — the numbers (Mifflin-St Jeor, EMA, rate, projection)
 

@@ -276,11 +276,21 @@ def _cmd_import(args: argparse.Namespace) -> int:
     existing_events = read_events(path=log)
     existing = _existing_type_date_keys(existing_events)
     readiness_dates = _existing_recovery_readiness_dates(existing_events)
+    workout_ts = {ev["ts"] for ev in existing_events if ev["type"] == "workout"}
     imported = skipped = 0
     for ev in parsed:
         day = ev["ts"][:10]
         etype = ev["type"]
-        if etype == "recovery" and ev.get("readiness") is not None:
+        if etype == "workout":
+            # Multiple workouts per day are normal (e.g. a two-leg bike
+            # commute), so day-granular dedup would drop real sessions.
+            # Garmin start times are stable, so exact-ts dedup keeps
+            # re-imports idempotent. NB: a manually logged session has a
+            # different ts and is NOT deduped against its Garmin twin.
+            if ev["ts"] in workout_ts:
+                skipped += 1
+                continue
+        elif etype == "recovery" and ev.get("readiness") is not None:
             # Field-aware dedup: a same-day manual recovery row without a
             # readiness value (e.g. soreness-only) must not block the Garmin
             # readiness row from a separate import — only skip once a
@@ -293,6 +303,8 @@ def _cmd_import(args: argparse.Namespace) -> int:
             continue
         append_event(ev, path=log)  # re-validated on the append path
         existing.add((etype, day))
+        if etype == "workout":
+            workout_ts.add(ev["ts"])
         if etype == "recovery" and ev.get("readiness") is not None:
             readiness_dates.add(day)
         imported += 1

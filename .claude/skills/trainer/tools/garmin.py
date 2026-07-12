@@ -7,22 +7,32 @@ turns such a file into a list of validated event dicts tagged
 lives in :data:`_GARMIN_METRICS` and is the single place to correct when a real
 export's headers differ from the documented ones below.
 
-Format assumption (stated so a wrong guess is a one-line table edit, not a
-rewrite): Garmin Connect's web "Export CSV" is *per-metric* — one metric page,
-one CSV — so one file == one metric, detected from its header row. Assumed
-documented columns:
+Format reality (verified against real Garmin Connect web exports, 2026-07-12;
+files start with a UTF-8 BOM and use ``--`` for missing values):
 
-- **Sleep**   — ``Date``, ``Total Sleep`` (a duration like ``7h 32m`` or
-  ``7:32``), optional ``Sleep Score`` (0-100, mapped to ``quality`` 1-5).
-- **Steps**   — ``Date``, ``Actual`` (step count; some exports label it ``Steps``).
-- **Readiness** — ``Date``, ``Score`` (Training Readiness / Body Battery 0-100,
-  mapped to a ``recovery`` event's ``readiness``).
+- **Activities** — ``Activity Type``, ``Date`` (``YYYY-MM-DD HH:MM:SS`` start
+  time), ``Time`` (``H:MM:SS`` duration) → one ``workout`` event per row with
+  the real start ``ts``; the activity type folds through
+  ``schema.normalize_kind`` (``Running`` → ``run`` …). VERIFIED against a real
+  export.
+- **Steps**   — an *unnamed* date column (``MM/DD/YYYY``) + ``Actual``
+  (``Date``/``Steps`` also accepted). VERIFIED — but the report exported at a
+  1-year zoom is *weekly totals*; uniform 7-day date spacing is detected and
+  rejected (re-export at a daily zoom, e.g. the 7-day view).
+- **Sleep**   — daily columns assumed ``Date`` + ``Total Sleep``/``Sleep
+  Duration`` (durations like ``6h 29min``/``7h 32m``/``7:32``), optional
+  ``Sleep Score`` → ``quality`` 1-5. The 1-year report export instead carries
+  ``Avg Score/Avg Duration/...`` weekly averages — any non-activity file with
+  ``Avg *`` headers is rejected with a re-export hint. Daily-zoom headers are
+  still UNVERIFIED against a real file.
+- **Readiness** — ``Date`` + ``Score``/``Readiness``/``Training Readiness``
+  (0-100) → a ``recovery`` event's ``readiness``. UNVERIFIED against a real
+  file.
 
-``Date`` is assumed ``YYYY-MM-DD``; ``YYYY-MM-DD HH:MM:SS`` is tolerated by taking
-the first 10 chars. Emitted events get ``ts`` at local noon (``T12:00:00``) — a
-neutral within-day time that keeps date-range filters and the ``(type, date)``
-dedup key unambiguous without implying a clock time the day-granular export never
-gave us.
+Dates are normalized to ISO (``YYYY-MM-DD`` and ``MM/DD/YYYY`` accepted).
+Day-granular events (sleep/steps/readiness) get ``ts`` at local noon
+(``T12:00:00``) — a neutral within-day time that keeps date-range filters and
+the ``(type, date)`` dedup key unambiguous; workouts keep their real start time.
 """
 
 from __future__ import annotations
@@ -30,11 +40,11 @@ from __future__ import annotations
 import csv
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from tools.schema import Event, EventType, validate_event
+from tools.schema import Event, EventType, normalize_kind, validate_event
 
 
 class GarminParseError(Exception):
@@ -58,6 +68,12 @@ def parse_garmin_export(path: Path, *, source: str = "garmin") -> list[Event]:
     unparseable/out-of-range cell.
     """
     rows, headers = _read_csv(path)
+    if not _is_activities(headers):
+        # Activities legitimately carry Avg HR/Avg Speed columns; in any other
+        # file an "Avg ..." header means a weekly-aggregate report export —
+        # checked before metric detection so the aggregate hint wins over a
+        # generic unrecognized-headers error.
+        _reject_aggregate_headers(path, headers)
     spec = _detect_metric(headers)
     events: list[Event] = []
     for row in rows:
@@ -72,6 +88,8 @@ def parse_garmin_export(path: Path, *, source: str = "garmin") -> list[Event]:
             raise GarminParseError(
                 f"{path}: invalid {spec.etype} row {row!r}: {exc}"
             ) from exc
+    if spec.etype == "steps":
+        _reject_weekly_spacing(path, events)
     return events
 
 
@@ -121,9 +139,27 @@ def _build_readiness(row: dict[str, str], spec: _MetricSpec) -> dict[str, Any]:
     }
 
 
+def _build_workout(row: dict[str, str], spec: _MetricSpec) -> dict[str, Any]:
+    kind, _known = normalize_kind(_row_value(row, spec))
+    duration = _row_opt(row, ("Time", "Elapsed Time"))
+    if duration is None:
+        raise GarminParseError(f"activity row missing duration (Time): {row!r}")
+    return {
+        "type": "workout",
+        "ts": _row_ts(row, spec),  # real start time, not noon
+        "kind": kind,
+        "duration_min": _parse_hms_minutes(duration),
+    }
+
+
+# Activities first: its header set also contains "Date", so it must win
+# detection before the day-granular metrics get a chance to mismatch.
 _GARMIN_METRICS: tuple[_MetricSpec, ...] = (
+    _MetricSpec("workout", ("Date",), ("Activity Type",), _build_workout),
     _MetricSpec("sleep", ("Date",), ("Total Sleep", "Sleep Duration"), _build_sleep),
-    _MetricSpec("steps", ("Date",), ("Actual", "Steps"), _build_steps),
+    # Steps: the real export's date column is UNNAMED (empty header) with
+    # MM/DD/YYYY values; "Date" kept as a fallback alias.
+    _MetricSpec("steps", ("Date", ""), ("Actual", "Steps"), _build_steps),
     _MetricSpec(
         "recovery",
         ("Date",),
@@ -144,7 +180,9 @@ def _read_csv(path: Path) -> tuple[list[dict[str, str]], list[str]]:
     if not path.exists():
         raise GarminParseError(f"file not found: {path}")
     try:
-        text = path.read_text(encoding="utf-8")
+        # utf-8-sig: real Garmin exports open with a UTF-8 BOM that would
+        # otherwise glue itself onto the first header name.
+        text = path.read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise GarminParseError(f"cannot read {path}: {exc}") from exc
     reader = csv.DictReader(text.splitlines())
@@ -186,10 +224,32 @@ def _row_date(row: dict[str, str], spec: _MetricSpec) -> str:
     raw = _lookup(row, spec.date_aliases)
     if raw is None or not raw.strip():
         raise GarminParseError(f"missing date in row {row!r}")
+    return _to_iso_date(raw)
+
+
+def _row_ts(row: dict[str, str], spec: _MetricSpec) -> str:
+    """Full ISO timestamp from a ``YYYY-MM-DD HH:MM:SS`` cell (activities)."""
+    raw = _lookup(row, spec.date_aliases)
+    if raw is None or not raw.strip():
+        raise GarminParseError(f"missing date in row {row!r}")
+    try:
+        return datetime.fromisoformat(raw.strip().replace(" ", "T")).isoformat(
+            timespec="seconds"
+        )
+    except ValueError:
+        # Date-only cell (e.g. a manually created activity) -> neutral noon.
+        return _noon(_to_iso_date(raw))
+
+
+def _to_iso_date(raw: str) -> str:
+    """Normalize a date cell to ISO: accepts ISO (date/datetime) and MM/DD/YYYY."""
     day = raw.strip()[:10]
-    if not _is_iso_date(day):
-        raise GarminParseError(f"unparseable date {raw!r}")
-    return day
+    if _is_iso_date(day):
+        return day
+    try:
+        return datetime.strptime(day, "%m/%d/%Y").date().isoformat()
+    except ValueError as exc:
+        raise GarminParseError(f"unparseable date {raw!r}") from exc
 
 
 def _row_value(row: dict[str, str], spec: _MetricSpec) -> str:
@@ -201,15 +261,58 @@ def _row_value(row: dict[str, str], spec: _MetricSpec) -> str:
 
 def _row_opt(row: dict[str, str], aliases: tuple[str, ...]) -> str | None:
     raw = _lookup(row, aliases)
-    if raw is None or not raw.strip():
+    if raw is None or _is_missing(raw):
         return None
     return raw.strip()
 
 
 def _row_is_blank(row: dict[str, str], spec: _MetricSpec) -> bool:
-    """A padded/missing day: the value cell is absent or whitespace-only."""
+    """A padded/missing day: the value cell is absent, blank, or Garmin's ``--``."""
     raw = _lookup(row, spec.value_aliases)
-    return raw is None or not raw.strip()
+    return raw is None or _is_missing(raw)
+
+
+def _is_missing(raw: str) -> bool:
+    """Garmin writes ``--`` for missing values; treat it like an empty cell."""
+    stripped = raw.strip()
+    return not stripped or stripped == "--"
+
+
+def _is_activities(headers: list[str]) -> bool:
+    return "activity type" in {_norm_header(h) for h in headers}
+
+
+def _reject_aggregate_headers(path: Path, headers: list[str]) -> None:
+    """Refuse weekly/monthly report exports (``Avg Score``, ``Avg Duration`` …).
+
+    The Reports pages export whatever the current zoom shows: a 1-year range
+    yields weekly *averages*, which cannot honestly become daily events.
+    """
+    avg = [h for h in headers if _norm_header(h).startswith("avg ")]
+    if avg:
+        raise GarminParseError(
+            f"{path}: aggregate report export (headers {avg!r}) — these are "
+            f"weekly/monthly averages, not daily rows. Re-export with the "
+            f"report range set to a daily zoom (e.g. the 7-day view)."
+        )
+
+
+def _reject_weekly_spacing(path: Path, events: list[Event]) -> None:
+    """Refuse a steps export whose rows are uniformly 7 days apart.
+
+    The weekly-totals export is column-identical to the daily one; the only
+    reliable tell is the date spacing (>= 2 rows, every gap exactly 7 days).
+    """
+    days = sorted(date.fromisoformat(ev["ts"][:10]) for ev in events)
+    if len(days) < 2:
+        return
+    gaps = {(b - a).days for a, b in zip(days, days[1:], strict=False)}
+    if gaps == {7}:
+        raise GarminParseError(
+            f"{path}: rows are uniformly 7 days apart — this is a weekly-totals "
+            f"report export, not daily counts. Re-export with the report range "
+            f"set to a daily zoom (e.g. the 7-day view)."
+        )
 
 
 def _is_iso_date(text: str) -> bool:
@@ -239,8 +342,21 @@ def _parse_duration_h(text: str) -> float:
     return round(hours, 2)
 
 
+def _parse_hms_minutes(text: str) -> float:
+    """Parse an activity duration ``H:MM:SS`` (or ``H:MM``) into minutes."""
+    parts = text.strip().split(":")
+    if len(parts) not in (2, 3) or not all(p.strip().isdigit() for p in parts):
+        raise GarminParseError(f"unparseable activity duration {text!r}")
+    nums = [int(p) for p in parts]
+    h, m, s = (nums[0], nums[1], nums[2]) if len(nums) == 3 else (nums[0], nums[1], 0)
+    return round(h * 60 + m + s / 60.0, 2)
+
+
 def _parse_hm_letters(lowered: str, original: str) -> float:
-    """Parse ``7h 32m`` / ``7h`` / ``32m`` forms into hours."""
+    """Parse ``7h 32m`` / ``6h 29min`` / ``7h`` / ``32m`` forms into hours."""
+    # Real exports write minutes as "min"; fold to the single-letter unit the
+    # char-walk below understands ("mins" degrades to "ms" and fails loudly).
+    lowered = lowered.replace("min", "m")
     h_part = 0.0
     m_part = 0.0
     token = ""

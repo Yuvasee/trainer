@@ -24,6 +24,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from tools.garmin import GarminParseError, parse_garmin_export
 from tools.paths import ensure_home, log_path
 from tools.schema import (
     CANONICAL_KINDS,
@@ -171,7 +172,7 @@ def resolve_log_path(path: Path | None = None) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint: ``add`` appends an event, ``list`` queries events."""
+    """CLI entrypoint: ``add`` appends, ``list`` queries, ``import`` ingests exports."""
     parser = argparse.ArgumentParser(
         prog="log", description="Append-only trainer event log."
     )
@@ -200,6 +201,13 @@ def main(argv: list[str] | None = None) -> int:
     p_list.add_argument("--since", default=None, help="inclusive start date/datetime")
     p_list.add_argument("--until", default=None, help="inclusive end date/datetime")
     p_list.set_defaults(func=_cmd_list)
+
+    p_import = sub.add_parser(
+        "import", help="import an external export into the log"
+    )
+    p_import.add_argument("provider", choices=["garmin"], help="export source")
+    p_import.add_argument("file", help="path to the exported CSV")
+    p_import.set_defaults(func=_cmd_import)
 
     args = parser.parse_args(argv)
     try:
@@ -252,6 +260,36 @@ def _cmd_list(args: argparse.Namespace) -> int:
     for event in events:
         print(json.dumps(event, ensure_ascii=False))
     return 0
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    if args.provider != "garmin":  # argparse choices already guard this
+        print(f"error: unknown import provider {args.provider!r}", file=sys.stderr)
+        return 2
+    try:
+        parsed = parse_garmin_export(Path(args.file))
+    except GarminParseError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    log = _path_arg(args)
+    existing = _existing_type_date_keys(read_events(path=log))
+    imported = skipped = 0
+    for ev in parsed:
+        key = (ev["type"], ev["ts"][:10])
+        if key in existing:
+            skipped += 1
+            continue
+        append_event(ev, path=log)  # re-validated on the append path
+        existing.add(key)
+        imported += 1
+    print(f"imported {imported}, skipped {skipped}")
+    return 0
+
+
+def _existing_type_date_keys(events: Iterable[Event]) -> set[tuple[str, str]]:
+    """Set of ``(type, YYYY-MM-DD)`` already present, for idempotent import dedup."""
+    return {(ev["type"], ev["ts"][:10]) for ev in events}
 
 
 def _path_arg(args: argparse.Namespace) -> Path | None:

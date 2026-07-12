@@ -10,6 +10,7 @@ log format never drifts between writer and reader.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -252,8 +253,23 @@ def _one_of(*allowed: str) -> Validator:
     return check
 
 
+def _require_finite(value: Any) -> str | None:
+    """Reject non-finite floats (NaN / ±Infinity).
+
+    ``json.loads`` parses the bare literals ``NaN``/``Infinity`` into floats,
+    so without this guard they slip through the numeric validators and land in
+    the append-only log, permanently poisoning every downstream average / EMA /
+    TDEE (they all collapse to ``nan``).
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return "must be a finite number"
+    return None
+
+
 def _non_negative(value: Any) -> str | None:
-    """A validator asserting ``value >= 0`` (no upper bound)."""
+    """A validator asserting ``value`` is finite and ``>= 0`` (no upper bound)."""
+    if (err := _require_finite(value)) is not None:
+        return err
     if value < 0:
         return "must be >= 0"
     return None

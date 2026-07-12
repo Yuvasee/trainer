@@ -317,6 +317,25 @@ def test_negative_meal_kcal_or_protein_rejected() -> None:
         )
 
 
+def test_non_finite_numbers_rejected() -> None:
+    # json.loads parses the bare literals NaN/Infinity into floats; they must
+    # never reach the append-only log or they poison every downstream average.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(SchemaError, match="kg must be a finite number"):
+            validate_event(
+                {"ts": "2026-06-06T07:30:00", "type": "weight", "kg": bad}
+            )
+        with pytest.raises(SchemaError, match="kcal must be a finite number"):
+            validate_event(
+                {
+                    "ts": "2026-06-06T12:30:00",
+                    "type": "meal",
+                    "kcal": bad,
+                    "protein_g": 30.0,
+                }
+            )
+
+
 def test_zero_values_still_accepted() -> None:
     # 0 is a legitimate boundary (e.g. a rest day), not an error.
     assert (

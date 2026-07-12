@@ -275,11 +275,25 @@ def _non_negative(value: Any) -> str | None:
     return None
 
 
+def _strictly_positive(value: Any) -> str | None:
+    """A validator asserting ``value`` is finite and strictly ``> 0``.
+
+    Used for quantities where 0 is physically impossible and would corrupt
+    downstream trends (e.g. a ``weight.kg`` of 0 poisons the EMA weight trend
+    and the observed-TDEE derivation).
+    """
+    if (err := _require_finite(value)) is not None:
+        return err
+    if value <= 0:
+        return "must be > 0"
+    return None
+
+
 _ONE_TO_FIVE = _in_range(1, 5)
 
 _FIELD_SPECS: dict[EventType, _FieldSpec] = {
     "weight": _FieldSpec(
-        required={"kg": float}, constraints={"kg": _non_negative}
+        required={"kg": float}, constraints={"kg": _strictly_positive}
     ),
     "workout": _FieldSpec(
         required={"kind": str, "duration_min": float},

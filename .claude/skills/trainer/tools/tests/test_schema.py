@@ -280,8 +280,14 @@ def test_negative_steps_count_rejected() -> None:
 
 
 def test_negative_weight_kg_rejected() -> None:
-    with pytest.raises(SchemaError, match="kg must be >= 0"):
+    with pytest.raises(SchemaError, match="kg must be > 0"):
         validate_event({"ts": "2026-06-06T07:30:00", "type": "weight", "kg": -5.0})
+
+
+def test_zero_weight_kg_rejected() -> None:
+    # A weight of 0 kg is physically impossible and would poison the EMA trend.
+    with pytest.raises(SchemaError, match="kg must be > 0"):
+        validate_event({"ts": "2026-06-06T07:30:00", "type": "weight", "kg": 0.0})
 
 
 def test_negative_workout_duration_rejected() -> None:

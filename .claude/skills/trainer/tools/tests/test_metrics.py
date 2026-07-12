@@ -883,6 +883,34 @@ def test_cli_tdee_observed_json(
     )
 
 
+def test_cli_tdee_observed_bmr_floor_prints_safety_note(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Low intake (1600 kcal/day) on a "cut" drives the suggested target below the
+    # ~1780 BMR, so it must be clamped and the output must explain *why* in plain
+    # language rather than the bare, self-contradictory "[BMR floor]" tag.
+    profile = tmp_path / "profile.md"
+    profile.write_text(PROFILE_TEXT, encoding="utf-8")
+    goals = tmp_path / "goals.md"
+    goals.write_text(
+        "- Target weight (kg): 75\n- Strategy (cut / recomp / lean-bulk): cut\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "log.jsonl"
+    events = [_weight("2026-01-01", 80.0), _weight("2026-01-15", 79.4)]
+    events += _meal_days("2026-01-01", 12, 1600.0)
+    log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    rc = main(
+        ["--log", str(log), "--profile", str(profile), "--goals", str(goals),
+         "tdee-observed"]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Safety:" in out
+    assert "BMR" in out
+    assert "[BMR floor]" not in out
+
+
 def test_cli_tdee_observed_sparse_meals_returns_2(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

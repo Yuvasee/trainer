@@ -1051,11 +1051,17 @@ def _cmd_tdee_observed(args: argparse.Namespace) -> int:
         f"Observed TDEE {result.observed_tdee_kcal:.0f} kcal/day "
         f"(formula {result.formula_tdee_kcal:.0f}, {result.delta_kcal:+.0f} delta)\n"
         f"Suggested target ({result.strategy}): "
-        f"{result.suggested_target_kcal:.0f} kcal/day"
-        f"{' [BMR floor]' if result.bmr_floored else ''}\n"
+        f"{result.suggested_target_kcal:.0f} kcal/day\n"
         f"Coverage: {result.meal_days_logged}/{result.window_days_actual} "
         f"meal-logged days"
     )
+    if result.bmr_floored:
+        text += (
+            f"\nSafety: target raised to your BMR "
+            f"({result.suggested_target_kcal:.0f} kcal/day) — the "
+            f"{result.strategy} math wanted less, but eating below BMR is "
+            f"unsafe, so a faster cut isn't advisable right now."
+        )
     return _emit(args, asdict(result), text)
 
 

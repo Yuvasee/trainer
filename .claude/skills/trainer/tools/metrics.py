@@ -148,6 +148,7 @@ class ObservedTdee:
     window_days_requested: int
     window_days_actual: int | None
     meal_days_logged: int
+    bmr_floored: bool
 
 
 @dataclass(frozen=True)
@@ -345,6 +346,7 @@ def observed_tdee(
     *,
     formula_tdee_kcal: float,
     strategy: Strategy,
+    bmr: float,
     window_days: int = DEFAULT_WINDOW_DAYS,
     min_meal_days: int = MIN_OBSERVED_TDEE_MEAL_DAYS,
 ) -> ObservedTdee:
@@ -365,6 +367,11 @@ def observed_tdee(
     else ``status="insufficient_meal_days"``. Either failure leaves every
     numeric field ``None`` and sets an explanatory ``message`` — the CLI wrapper
     turns that into ``MetricsInputError`` (exit code 2).
+
+    ``bmr`` (the same BMR :func:`compute_bmr_tdee` computes for the caller's
+    profile — never re-derived here) floors ``suggested_target_kcal`` exactly
+    like :func:`compute_macros` floors its calorie target: a suggested target
+    below BMR is clamped to BMR and ``bmr_floored`` is set on the result.
     """
     win = _trend_window(trend, window_days)
     if win is None:
@@ -384,6 +391,7 @@ def observed_tdee(
             window_days_requested=window_days,
             window_days_actual=None,
             meal_days_logged=0,
+            bmr_floored=False,
         )
 
     oldest, newest, actual_days = win
@@ -406,12 +414,16 @@ def observed_tdee(
             window_days_requested=window_days,
             window_days_actual=actual_days,
             meal_days_logged=meal_days_logged,
+            bmr_floored=False,
         )
 
     mean_daily_kcal = sum(daily_kcal.values()) / meal_days_logged
     delta_trend_kg = newest.ema_kg - oldest.ema_kg
     observed = mean_daily_kcal - (delta_trend_kg / actual_days * KCAL_PER_KG)
     suggested_target = observed * _STRATEGY_TDEE_MULT[strategy]
+    bmr_floored = suggested_target < bmr
+    if bmr_floored:
+        suggested_target = bmr
     return ObservedTdee(
         status="ok",
         message=(
@@ -428,6 +440,7 @@ def observed_tdee(
         window_days_requested=window_days,
         window_days_actual=actual_days,
         meal_days_logged=meal_days_logged,
+        bmr_floored=bmr_floored,
     )
 
 
@@ -1028,6 +1041,7 @@ def _cmd_tdee_observed(args: argparse.Namespace) -> int:
         trend,
         formula_tdee_kcal=bt.tdee,
         strategy=goals.strategy,
+        bmr=bt.bmr,
         window_days=args.window_days,
     )
     if result.status != "ok":
@@ -1037,7 +1051,8 @@ def _cmd_tdee_observed(args: argparse.Namespace) -> int:
         f"Observed TDEE {result.observed_tdee_kcal:.0f} kcal/day "
         f"(formula {result.formula_tdee_kcal:.0f}, {result.delta_kcal:+.0f} delta)\n"
         f"Suggested target ({result.strategy}): "
-        f"{result.suggested_target_kcal:.0f} kcal/day\n"
+        f"{result.suggested_target_kcal:.0f} kcal/day"
+        f"{' [BMR floor]' if result.bmr_floored else ''}\n"
         f"Coverage: {result.meal_days_logged}/{result.window_days_actual} "
         f"meal-logged days"
     )

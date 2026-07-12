@@ -678,6 +678,7 @@ def test_observed_tdee_loss_raises_estimate_above_intake() -> None:
         trend,
         formula_tdee_kcal=2400.0,
         strategy="cut",
+        bmr=1000.0,
     )
     assert result.status == "ok"
     assert result.delta_trend_kg == pytest.approx(-1.4)
@@ -699,10 +700,12 @@ def test_observed_tdee_gain_lowers_estimate_below_intake() -> None:
         trend,
         formula_tdee_kcal=2400.0,
         strategy="recomp",
+        bmr=1000.0,
     )
     assert result.status == "ok"
     assert result.observed_tdee_kcal == pytest.approx(1430.0)
     assert result.observed_tdee_kcal < result.mean_daily_kcal  # sign not flipped
+    assert result.bmr_floored is False
 
 
 def test_observed_tdee_sparse_meals_refuses() -> None:
@@ -712,6 +715,7 @@ def test_observed_tdee_sparse_meals_refuses() -> None:
         trend,
         formula_tdee_kcal=2400.0,
         strategy="cut",
+        bmr=1000.0,
     )
     assert result.status == "insufficient_meal_days"
     assert result.observed_tdee_kcal is None
@@ -727,6 +731,7 @@ def test_observed_tdee_boundary_ten_meal_days_ok() -> None:
         trend,
         formula_tdee_kcal=2400.0,
         strategy="cut",
+        bmr=1000.0,
     )
     assert result.status == "ok"  # boundary is inclusive (>= 10, not > 10)
     assert result.meal_days_logged == 10
@@ -740,7 +745,9 @@ def test_observed_tdee_estimated_meals_count() -> None:
         for d in ("2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-10")
     ]
     meals = _meal_days("2026-01-01", 5, 2000.0) + est_days
-    result = observed_tdee(meals, trend, formula_tdee_kcal=2400.0, strategy="cut")
+    result = observed_tdee(
+        meals, trend, formula_tdee_kcal=2400.0, strategy="cut", bmr=1000.0
+    )
     assert result.status == "ok"
     assert result.meal_days_logged == 10
     # mean over all 10 days = (5*2000 + 5*2400)/10 = 2200 — estimated included.
@@ -753,7 +760,9 @@ def test_observed_tdee_same_day_meals_summed() -> None:
     meals = _meal_days("2026-01-01", 9, 2200.0)
     meals.append(_meal("2026-01-10", 800.0))
     meals.append(_meal("2026-01-10", 1400.0))
-    result = observed_tdee(meals, trend, formula_tdee_kcal=2400.0, strategy="cut")
+    result = observed_tdee(
+        meals, trend, formula_tdee_kcal=2400.0, strategy="cut", bmr=1000.0
+    )
     assert result.status == "ok"
     assert result.meal_days_logged == 10  # 2026-01-10 counted once
     assert result.mean_daily_kcal == pytest.approx(2200.0)  # summed to 2200
@@ -763,7 +772,9 @@ def test_observed_tdee_meals_outside_window_excluded() -> None:
     trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 78.6)])
     # 12 meal days in-window + 3 days before the window start — excluded.
     meals = _meal_days("2025-12-20", 3, 9999.0) + _meal_days("2026-01-01", 12, 2200.0)
-    result = observed_tdee(meals, trend, formula_tdee_kcal=2400.0, strategy="cut")
+    result = observed_tdee(
+        meals, trend, formula_tdee_kcal=2400.0, strategy="cut", bmr=1000.0
+    )
     assert result.status == "ok"
     assert result.meal_days_logged == 12
     assert result.mean_daily_kcal == pytest.approx(2200.0)
@@ -776,10 +787,12 @@ def test_observed_tdee_single_weigh_in_refuses() -> None:
         trend,
         formula_tdee_kcal=2400.0,
         strategy="cut",
+        bmr=1000.0,
     )
     assert result.status == "insufficient_weight_trend"
     assert result.window_days_actual is None
     assert result.meal_days_logged == 0
+    assert result.bmr_floored is False
 
 
 def test_observed_tdee_short_trend_refuses() -> None:
@@ -790,6 +803,7 @@ def test_observed_tdee_short_trend_refuses() -> None:
         trend,
         formula_tdee_kcal=2400.0,
         strategy="cut",
+        bmr=1000.0,
     )
     assert result.status == "insufficient_weight_trend"
 
@@ -802,11 +816,29 @@ def test_observed_tdee_window_clamped_to_data() -> None:
         trend,
         formula_tdee_kcal=2400.0,
         strategy="cut",
+        bmr=1000.0,
         window_days=28,
     )
     assert result.status == "ok"
     assert result.window_days_requested == 28
     assert result.window_days_actual == 14
+
+
+def test_observed_tdee_suggested_target_floored_at_bmr() -> None:
+    # observed = 1430 (as in the gain test); "cut" mult 0.85 => 1215.5 suggested,
+    # which is below a high bmr, so the result must be clamped to bmr.
+    trend = _trend_from([("2026-01-01", 80.0), ("2026-01-15", 81.4)])
+    result = observed_tdee(
+        _meal_days("2026-01-01", 12, 2200.0),
+        trend,
+        formula_tdee_kcal=2400.0,
+        strategy="cut",
+        bmr=1600.0,
+    )
+    assert result.status == "ok"
+    assert result.observed_tdee_kcal == pytest.approx(1430.0)
+    assert result.suggested_target_kcal == pytest.approx(1600.0)
+    assert result.bmr_floored is True
 
 
 # --- CLI ---

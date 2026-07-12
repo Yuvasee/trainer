@@ -265,6 +265,74 @@ def test_soreness_stress_quality_range_enforced() -> None:
         )
 
 
+def test_negative_sleep_hours_rejected() -> None:
+    with pytest.raises(SchemaError, match="hours must be >= 0"):
+        validate_event(
+            {"ts": "2026-06-06T23:00:00", "type": "sleep", "hours": -1.0}
+        )
+
+
+def test_negative_steps_count_rejected() -> None:
+    with pytest.raises(SchemaError, match="count must be >= 0"):
+        validate_event(
+            {"ts": "2026-06-06T21:00:00", "type": "steps", "count": -100}
+        )
+
+
+def test_negative_weight_kg_rejected() -> None:
+    with pytest.raises(SchemaError, match="kg must be >= 0"):
+        validate_event({"ts": "2026-06-06T07:30:00", "type": "weight", "kg": -5.0})
+
+
+def test_negative_workout_duration_rejected() -> None:
+    with pytest.raises(SchemaError, match="duration_min must be >= 0"):
+        validate_event(
+            {
+                "ts": "2026-06-06T18:00:00",
+                "type": "workout",
+                "kind": "run",
+                "duration_min": -30.0,
+            }
+        )
+
+
+def test_negative_meal_kcal_or_protein_rejected() -> None:
+    with pytest.raises(SchemaError, match="kcal must be >= 0"):
+        validate_event(
+            {
+                "ts": "2026-06-06T12:30:00",
+                "type": "meal",
+                "kcal": -100.0,
+                "protein_g": 30.0,
+            }
+        )
+    with pytest.raises(SchemaError, match="protein_g must be >= 0"):
+        validate_event(
+            {
+                "ts": "2026-06-06T12:30:00",
+                "type": "meal",
+                "kcal": 500.0,
+                "protein_g": -5.0,
+            }
+        )
+
+
+def test_zero_values_still_accepted() -> None:
+    # 0 is a legitimate boundary (e.g. a rest day), not an error.
+    assert (
+        validate_event({"ts": "2026-06-06T21:00:00", "type": "steps", "count": 0})[
+            "count"  # type: ignore[typeddict-item]
+        ]
+        == 0
+    )
+    assert (
+        validate_event({"ts": "2026-06-06T23:00:00", "type": "sleep", "hours": 0.0})[
+            "hours"  # type: ignore[typeddict-item]
+        ]
+        == 0.0
+    )
+
+
 def test_meal_estimated_accepts_bool() -> None:
     for flag in (True, False):
         ev = validate_event(

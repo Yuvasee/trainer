@@ -33,9 +33,14 @@ EventType = Literal[
 EVENT_TYPES: tuple[EventType, ...] = get_args(EventType)
 
 # Canonical workout kinds and the aliases we fold into them. This is the single
-# source of truth for workout vocabulary; writers normalize against it at log
-# time and readers may normalize historical rows at read time. Matching is
-# case-insensitive (see ``normalize_kind``); unknown kinds are accepted as-is.
+# source of truth for workout vocabulary. Normalization is opt-in, not part of
+# this module's write path: ``new_event``/``validate_event`` accept ``kind`` as
+# given and never call ``normalize_kind`` themselves. Today the only caller is
+# the CLI ``log add`` boundary (``log.py._cmd_add``), which normalizes before
+# building the event; callers going through ``new_event``/``log_event``
+# directly, or reading historical rows, get whatever string was written.
+# Matching is case-insensitive (see ``normalize_kind``); unknown kinds are
+# accepted as-is.
 CANONICAL_KINDS: frozenset[str] = frozenset(
     {"strength", "run", "cycling", "yoga", "swim", "mobility", "dance"}
 )
@@ -247,23 +252,39 @@ def _one_of(*allowed: str) -> Validator:
     return check
 
 
+def _non_negative(value: Any) -> str | None:
+    """A validator asserting ``value >= 0`` (no upper bound)."""
+    if value < 0:
+        return "must be >= 0"
+    return None
+
+
 _ONE_TO_FIVE = _in_range(1, 5)
 
 _FIELD_SPECS: dict[EventType, _FieldSpec] = {
-    "weight": _FieldSpec(required={"kg": float}),
+    "weight": _FieldSpec(
+        required={"kg": float}, constraints={"kg": _non_negative}
+    ),
     "workout": _FieldSpec(
-        required={"kind": str, "duration_min": float}, optional={"notes": str}
+        required={"kind": str, "duration_min": float},
+        optional={"notes": str},
+        constraints={"duration_min": _non_negative},
     ),
     "meal": _FieldSpec(
         required={"kcal": float, "protein_g": float},
         optional={"notes": str, "estimated": bool},
+        constraints={"kcal": _non_negative, "protein_g": _non_negative},
     ),
     "sleep": _FieldSpec(
         required={"hours": float},
         optional={"quality": int, "source": str},
-        constraints={"quality": _ONE_TO_FIVE},
+        constraints={"quality": _ONE_TO_FIVE, "hours": _non_negative},
     ),
-    "steps": _FieldSpec(required={"count": int}, optional={"source": str}),
+    "steps": _FieldSpec(
+        required={"count": int},
+        optional={"source": str},
+        constraints={"count": _non_negative},
+    ),
     "recovery": _FieldSpec(
         required={},
         optional={

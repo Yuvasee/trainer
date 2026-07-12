@@ -8,13 +8,14 @@ tools.log append path and read back; determinism comes from the ``today=`` /
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 
 from tools.log import append_event
-from tools.metrics import Goals, Profile, TrendPoint, WeightTrend
+from tools.metrics import Goals, MacroTargets, Profile, TrendPoint, WeightTrend
 from tools.report import (
     _SPARSE_NUTRITION_MSG,
     DailyNudge,
@@ -468,6 +469,50 @@ def test_render_nudge_contains_targets() -> None:
     text = render_nudge(nudge)
     assert f"{nudge.macros.protein_g:.0f} g" in text
     assert f"{nudge.macros.kcal:.0f} kcal" in text
+
+
+def test_render_nudge_pretty_strategy_label() -> None:
+    # V-008: nudge/today must render `lean-bulk`, never the raw enum token.
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="lean_bulk"),
+        recent=None,
+        trend=None,
+        today=TODAY,
+    )
+    text = render_nudge(nudge)
+    assert "lean-bulk" in text
+    assert "lean_bulk" not in text
+
+
+def test_render_nudge_bmr_floor_note() -> None:
+    # V-007: a floored target renders the shared plain-language Safety note,
+    # not the old terse `[BMR floor]` tag. The floor is unreachable through
+    # build_nudge's activity x strategy multipliers (min 1.2 x 0.85 > 1), so
+    # swap in a floored MacroTargets and exercise the pure renderer directly.
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=None,
+        trend=None,
+        today=TODAY,
+    )
+    assert nudge.macros is not None
+    floored = replace(
+        nudge,
+        macros=MacroTargets(
+            strategy="cut",
+            kcal=1600.0,
+            protein_g=150.0,
+            fat_g=53.0,
+            carbs_g=131.0,
+            bmr_floored=True,
+        ),
+    )
+    text = render_nudge(floored)
+    assert "Safety:" in text
+    assert "raised to BMR" in text
+    assert "[BMR floor]" not in text
 
 
 def test_render_rollups_table(tmp_path: Path) -> None:

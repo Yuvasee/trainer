@@ -582,18 +582,26 @@ _STRATEGY_TDEE_MULT: dict[Strategy, float] = {
     "lean_bulk": 1.10,
 }
 
-# Human-facing labels for the internal strategy enum (avoid printing the raw
-# `lean_bulk` underscore token in user text).
-_STRATEGY_LABEL: dict[Strategy, str] = {
-    "cut": "cut",
-    "recomp": "recomp",
-    "lean_bulk": "lean-bulk",
-}
-
-
 def strategy_label(strategy: Strategy) -> str:
-    """Return the human-facing label for a strategy enum value."""
-    return _STRATEGY_LABEL.get(strategy, strategy.replace("_", "-"))
+    """Return the human-facing label for a strategy enum value.
+
+    Avoids printing the raw ``lean_bulk`` underscore token in user text.
+    """
+    return strategy.replace("_", "-")
+
+
+def bmr_floor_note(target_kcal: float, strategy: Strategy) -> str:
+    """One-line plain-language explanation for a BMR-floored calorie target.
+
+    Shared by every surface that prints a floored target (``metrics targets``,
+    ``metrics tdee-observed``, ``report nudge``/``today``) so the safety wording
+    stays consistent and strategy-neutral.
+    """
+    return (
+        f"Safety: the {strategy_label(strategy)} math wanted less than your "
+        f"BMR, but eating below BMR is unsafe, so your target was raised to "
+        f"BMR ({target_kcal:.0f} kcal/day)."
+    )
 
 _SEX_ALIASES: dict[str, str] = {
     "male": "male",
@@ -947,11 +955,12 @@ def _cmd_targets(args: argparse.Namespace) -> int:
     text = (
         f"BMR {bt.bmr:.0f} kcal/day   TDEE {bt.tdee:.0f} kcal/day "
         f"({bt.activity} x{bt.activity_factor})\n"
-        f"Target ({macros.strategy}): {macros.kcal:.0f} kcal/day"
-        f"{' [BMR floor]' if macros.bmr_floored else ''}\n"
+        f"Target ({strategy_label(macros.strategy)}): {macros.kcal:.0f} kcal/day\n"
         f"  Protein {macros.protein_g:.0f} g · Fat {macros.fat_g:.0f} g · "
         f"Carbs {macros.carbs_g:.0f} g"
     )
+    if macros.bmr_floored:
+        text += f"\n{bmr_floor_note(macros.kcal, macros.strategy)}"
     return _emit(args, {"bmr_tdee": asdict(bt), "macros": asdict(macros)}, text)
 
 
@@ -1069,12 +1078,7 @@ def _cmd_tdee_observed(args: argparse.Namespace) -> int:
         f"meal-logged days"
     )
     if result.bmr_floored:
-        text += (
-            f"\nSafety: target held at your BMR "
-            f"({result.suggested_target_kcal:.0f} kcal/day) — the "
-            f"{strategy_label(result.strategy)} math wanted less, but eating "
-            f"below BMR is unsafe, so your target was raised to BMR."
-        )
+        text += f"\n{bmr_floor_note(result.suggested_target_kcal, result.strategy)}"
     return _emit(args, asdict(result), text)
 
 

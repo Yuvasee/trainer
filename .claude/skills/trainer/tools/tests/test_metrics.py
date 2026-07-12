@@ -25,6 +25,7 @@ from tools.metrics import (
     parse_kv_markdown,
     project_to_goal,
     rate_of_change,
+    strategy_label,
     weight_trend,
 )
 from tools.schema import MealEvent, WeightEvent, new_event
@@ -944,6 +945,38 @@ def test_cli_tdee_observed_bmr_floor_note_is_strategy_neutral(
     assert "lean_bulk" not in out
     # No cut-only wording leaking into a lean-bulk user's note.
     assert "faster cut" not in out
+
+
+def test_strategy_label_all_strategies() -> None:
+    # V-008/S4: every enum value renders without the raw underscore token,
+    # including recomp (previously untested).
+    assert strategy_label("cut") == "cut"
+    assert strategy_label("recomp") == "recomp"
+    assert strategy_label("lean_bulk") == "lean-bulk"
+
+
+def test_cli_targets_pretty_strategy_label(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # V-008: `metrics targets` must render the human label, not raw `lean_bulk`.
+    profile = tmp_path / "profile.md"
+    profile.write_text(PROFILE_TEXT, encoding="utf-8")
+    goals = tmp_path / "goals.md"
+    goals.write_text(
+        "- Target weight (kg): 75\n- Strategy (cut / recomp / lean-bulk): lean-bulk\n",
+        encoding="utf-8",
+    )
+    empty_log = tmp_path / "empty.jsonl"
+    empty_log.write_text("", encoding="utf-8")
+    rc = main(
+        ["--profile", str(profile), "--goals", str(goals),
+         "--log", str(empty_log), "targets"]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Target (lean-bulk):" in out
+    assert "lean_bulk" not in out
+    assert "[BMR floor]" not in out
 
 
 def test_cli_tdee_observed_sparse_meals_returns_2(

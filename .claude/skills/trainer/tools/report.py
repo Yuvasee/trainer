@@ -37,12 +37,14 @@ from tools.metrics import (
     Projection,
     RateCheck,
     WeightTrend,
+    bmr_floor_note,
     compute_bmr_tdee,
     compute_macros,
     load_goals,
     load_profile,
     project_to_goal,
     rate_of_change,
+    strategy_label,
     weight_trend,
 )
 from tools.paths import ensure_home, today_path
@@ -443,10 +445,12 @@ def render_nudge(nudge: DailyNudge) -> str:
     ]
     if nudge.macros is not None and nudge.bmr_tdee is not None:
         m, bt = nudge.macros, nudge.bmr_tdee
-        floor = " [BMR floor]" if m.bmr_floored else ""
         lines.append(
-            f"- Calories: {m.kcal:.0f} kcal (TDEE {bt.tdee:.0f}, {m.strategy}){floor}"
+            f"- Calories: {m.kcal:.0f} kcal "
+            f"(TDEE {bt.tdee:.0f}, {strategy_label(m.strategy)})"
         )
+        if m.bmr_floored:
+            lines.append(f"- {bmr_floor_note(m.kcal, m.strategy)}")
         lines.append(
             f"- Protein {m.protein_g:.0f} g · Fat {m.fat_g:.0f} g · "
             f"Carbs {m.carbs_g:.0f} g"

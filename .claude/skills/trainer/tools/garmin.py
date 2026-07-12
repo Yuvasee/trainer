@@ -19,12 +19,14 @@ files start with a UTF-8 BOM and use ``--`` for missing values):
   (``Date``/``Steps`` also accepted). VERIFIED — but the report exported at a
   1-year zoom is *weekly totals*; uniform 7-day date spacing is detected and
   rejected (re-export at a daily zoom, e.g. the 7-day view).
-- **Sleep**   — daily columns assumed ``Date`` + ``Total Sleep``/``Sleep
-  Duration`` (durations like ``6h 29min``/``7h 32m``/``7:32``), optional
-  ``Sleep Score`` → ``quality`` 1-5. The 1-year report export instead carries
-  ``Avg Score/Avg Duration/...`` weekly averages — any non-activity file with
-  ``Avg *`` headers is rejected with a re-export hint. Daily-zoom headers are
-  still UNVERIFIED against a real file.
+- **Sleep**   — VERIFIED daily export: the date column is named after the
+  report zoom (``Sleep Score 4 Weeks`` …) so the FIRST column is the date
+  fallback (``"*"`` alias); ``Duration`` (``6h 6min``; ``Total Sleep``/``Sleep
+  Duration``/``7:32`` also accepted) → ``hours``; ``Score`` (0-100; ``Sleep
+  Score`` too) → ``quality`` 1-5. Not-worn days are all-``--`` rows and are
+  skipped. The 1-year report export instead carries ``Avg Score/Avg
+  Duration/...`` weekly averages — any non-activity file with ``Avg *``
+  headers is rejected with a re-export hint.
 - **Readiness** — ``Date`` + ``Score``/``Readiness``/``Training Readiness``
   (0-100) → a ``recovery`` event's ``readiness``. UNVERIFIED against a real
   file.
@@ -117,7 +119,7 @@ def _build_sleep(row: dict[str, str], spec: _MetricSpec) -> dict[str, Any]:
         "ts": _noon(_row_date(row, spec)),
         "hours": _parse_duration_h(_row_value(row, spec)),
     }
-    score = _row_opt(row, ("Sleep Score",))
+    score = _row_opt(row, ("Sleep Score", "Score"))
     if score:
         ev["quality"] = _score_to_quality(_parse_int(score))
     return ev
@@ -156,7 +158,15 @@ def _build_workout(row: dict[str, str], spec: _MetricSpec) -> dict[str, Any]:
 # detection before the day-granular metrics get a chance to mismatch.
 _GARMIN_METRICS: tuple[_MetricSpec, ...] = (
     _MetricSpec("workout", ("Date",), ("Activity Type",), _build_workout),
-    _MetricSpec("sleep", ("Date",), ("Total Sleep", "Sleep Duration"), _build_sleep),
+    # Sleep: the real daily export names its date column after the report zoom
+    # ("Sleep Score 4 Weeks", ...), so "*" falls back to the FIRST column; the
+    # duration column is plain "Duration" there.
+    _MetricSpec(
+        "sleep",
+        ("Date", "*"),
+        ("Total Sleep", "Sleep Duration", "Duration"),
+        _build_sleep,
+    ),
     # Steps: the real export's date column is UNNAMED (empty header) with
     # MM/DD/YYYY values; "Date" kept as a fallback alias.
     _MetricSpec("steps", ("Date", ""), ("Actual", "Steps"), _build_steps),
@@ -197,7 +207,9 @@ def _detect_metric(headers: list[str]) -> _MetricSpec:
     """Pick the metric whose date + value columns are both present in ``headers``."""
     present = {_norm_header(h) for h in headers}
     for spec in _GARMIN_METRICS:
-        has_date = any(_norm_header(a) in present for a in spec.date_aliases)
+        has_date = any(
+            a == "*" or _norm_header(a) in present for a in spec.date_aliases
+        )
         has_value = any(_norm_header(a) in present for a in spec.value_aliases)
         if has_date and has_value:
             return spec
@@ -212,8 +224,16 @@ def _norm_header(name: str) -> str:
 
 
 def _lookup(row: dict[str, str], aliases: tuple[str, ...]) -> str | None:
-    """First present value among ``aliases`` (header-normalized), else ``None``."""
+    """First present value among ``aliases`` (header-normalized), else ``None``.
+
+    The sentinel alias ``"*"`` matches the FIRST column, whatever its name —
+    for exports whose date-column header varies with the report zoom.
+    """
     for alias in aliases:
+        if alias == "*":
+            if row:
+                return next(iter(row.values()))
+            continue
         key = _norm_header(alias)
         if key in row:
             return row[key]

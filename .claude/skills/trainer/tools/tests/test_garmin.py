@@ -206,6 +206,37 @@ def test_parse_sleep_min_suffix_duration(tmp_path: Path) -> None:
     assert events[0]["hours"] == round(6 + 29 / 60, 2)  # type: ignore[typeddict-item]
 
 
+def test_parse_steps_daily_with_goal_column(tmp_path: Path) -> None:
+    # Real daily-zoom re-export adds a "Goal" column; ignored.
+    csv_path = tmp_path / "steps.csv"
+    csv_path.write_bytes(
+        "﻿,Actual,Goal\n06/15/2026,6178,8000\n06/16/2026,2751,8000\n".encode()
+    )
+    events = parse_garmin_export(csv_path)
+    assert [ev["count"] for ev in events] == [6178, 2751]  # type: ignore[typeddict-item]
+
+
+def test_parse_sleep_daily_real_format(tmp_path: Path) -> None:
+    # Real daily sleep export: date column named after the zoom ("Sleep Score
+    # 4 Weeks"), plain "Duration"/"Score" columns, extra health columns, and
+    # an all-"--" not-worn day that must be skipped.
+    csv_path = tmp_path / "sleep.csv"
+    csv_path.write_bytes(
+        "﻿Sleep Score 4 Weeks,Score,Resting Heart Rate,Body Battery,Pulse Ox,"
+        "Respiration,HRV Status,Quality,Duration,Bedtime,Wake Time\n"
+        "2026-07-12,64,46,63,--,15.44,54,Fair,6h 6min,1:26 AM,7:34 AM\n"
+        "2026-06-22,--,--,--,--,--,--,--,--,--,--\n"
+        "2026-07-11,79,50,61,--,14.97,53,Fair,7h 33min,12:59 AM,9:20 AM\n".encode()
+    )
+    events = parse_garmin_export(csv_path)
+    assert len(events) == 2  # not-worn 06-22 row skipped
+    first = events[0]
+    assert first["type"] == "sleep"
+    assert first["ts"] == "2026-07-12T12:00:00"
+    assert first["hours"] == round(6 + 6 / 60, 2)  # type: ignore[typeddict-item]
+    assert 1 <= first["quality"] <= 5  # type: ignore[typeddict-item]
+
+
 def _activities_csv(path: Path) -> Path:
     # Column subset + value shapes taken from a real Activities.csv (BOM,
     # datetime start, H:MM:SS duration, "--" for missing).

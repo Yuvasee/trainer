@@ -144,12 +144,14 @@ detected (different ts). An unrecognized-header or invalid export fails loudly
 ```bash
 python3 tools/cli.py log import garmin ~/Downloads/Activities.csv
 ```
-> Verified against real exports (2026-07-12): Activities.csv and the Steps
-> report import; **Reports-page exports at a 1-year zoom are weekly
+> Verified against real exports (2026-07-12): Activities.csv plus daily-zoom
+> Sleep and Steps reports all import (sleep's date column is named after the
+> report zoom — the first column is used; not-worn days are all-`--` rows and
+> are skipped). **Reports-page exports at a 1-year zoom are weekly
 > aggregates** (`Avg *` sleep columns; steps rows 7 days apart) and are
-> rejected with a hint to re-export at a daily zoom (7-day view). Daily-zoom
-> sleep and readiness headers remain unverified — if a real export differs,
-> correct the one mapping table in `tools/garmin.py` (`_GARMIN_METRICS`).
+> rejected with a hint to re-export at a daily zoom. Only the readiness
+> export remains unverified — if a real export differs, correct the one
+> mapping table in `tools/garmin.py` (`_GARMIN_METRICS`).
 
 ### 3.2 `metrics` — the numbers (Mifflin-St Jeor, EMA, rate, projection)
 

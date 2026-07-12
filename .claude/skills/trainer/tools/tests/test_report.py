@@ -16,6 +16,7 @@ import pytest
 from tools.log import append_event
 from tools.metrics import Goals, Profile, TrendPoint, WeightTrend
 from tools.report import (
+    _SPARSE_NUTRITION_MSG,
     DailyNudge,
     build_nudge,
     load_and_build_nudge,
@@ -512,3 +513,214 @@ def test_cli_nudge_write(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     assert rc == 0
     assert out.exists()
     assert "# Today — 2026-06-30" in out.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 — adherence summary + sparse nutrition + readiness surfacing
+# ---------------------------------------------------------------------------
+
+
+def test_summarize_week_adherence_summary() -> None:
+    events = [
+        _ev("adherence", WEEK_START, status="under"),
+        _ev("adherence", WEEK_START, status="on-plan"),
+        _ev("adherence", WEEK_START + timedelta(days=1), status="under"),
+    ]
+    a = summarize_week(events, week_start=WEEK_START, today=TODAY).adherence
+    assert a.logged_days == 2
+    assert a.count == 3
+    assert a.by_status == (("under", 2), ("on-plan", 1))
+
+
+def test_nutrition_sparse_when_few_meal_days() -> None:
+    events = [
+        _ev("meal", WEEK_START + timedelta(days=i), kcal=2000.0, protein_g=100.0)
+        for i in range(3)
+    ]
+    r = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert r.partial is False
+    assert r.nutrition_coverage_days == 3
+    assert r.nutrition_sparse is True
+
+
+def test_adherence_soft_coverage_prevents_sparse() -> None:
+    events = [
+        _ev("meal", WEEK_START, kcal=2000.0, protein_g=100.0),
+        _ev("meal", WEEK_START + timedelta(days=1), kcal=2000.0, protein_g=100.0),
+        _ev("adherence", WEEK_START + timedelta(days=2), status="on-plan"),
+        _ev("adherence", WEEK_START + timedelta(days=3), status="over"),
+    ]
+    r = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert r.nutrition_coverage_days == 4  # 2 meal-days ∪ 2 adherence-days
+    assert r.nutrition_sparse is False
+
+
+def test_meal_and_adherence_same_day_union_not_double_counted() -> None:
+    events = [
+        _ev("meal", WEEK_START, kcal=2000.0, protein_g=100.0),
+        _ev("adherence", WEEK_START, status="on-plan"),  # same day as the meal
+        _ev("meal", WEEK_START + timedelta(days=1), kcal=2000.0, protein_g=100.0),
+    ]
+    r = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert r.nutrition_coverage_days == 2  # union, not 3
+    assert r.nutrition_sparse is True
+
+
+def test_partial_week_never_sparse(tmp_path: Path) -> None:
+    this_week_start = TODAY - timedelta(days=TODAY.weekday())
+    r = summarize_week(
+        [_ev("meal", this_week_start, kcal=2000.0, protein_g=100.0)],
+        week_start=this_week_start,
+        today=TODAY,
+    )
+    assert r.partial is True
+    assert r.nutrition_sparse is False
+
+
+def test_full_nutrition_week_not_sparse() -> None:
+    events = [
+        _ev("meal", WEEK_START + timedelta(days=i), kcal=2000.0, protein_g=100.0)
+        for i in range(4)
+    ]
+    r = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert r.nutrition_coverage_days == 4
+    assert r.nutrition_sparse is False
+
+
+def test_render_rollups_shows_sparse_marker_and_footnote(tmp_path: Path) -> None:
+    # A completed week with only 1 meal-day -> sparse.
+    events = [_ev("meal", WEEK_START, kcal=2000.0, protein_g=100.0)]
+    path = _write_log(tmp_path, events)
+    summary = weekly_rollups(path, weeks=6, today=TODAY)
+    text = render_rollups(summary)
+    assert "nutr" in text
+    assert "!" in text
+    assert _SPARSE_NUTRITION_MSG in text
+
+
+def test_render_rollups_no_footnote_when_not_sparse(tmp_path: Path) -> None:
+    events = [
+        _ev("meal", WEEK_START + timedelta(days=i), kcal=2000.0, protein_g=100.0)
+        for i in range(4)
+    ]
+    path = _write_log(tmp_path, events)
+    summary = weekly_rollups(path, weeks=1, today=TODAY)
+    text = render_rollups(summary)
+    assert _SPARSE_NUTRITION_MSG not in text
+
+
+def test_cli_rollup_json_exposes_sparse(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    events = [
+        _ev("meal", WEEK_START, kcal=2000.0, protein_g=100.0),
+        _ev("adherence", WEEK_START + timedelta(days=1), status="on-plan"),
+    ]
+    path = _write_log(tmp_path, events)
+    rc = main(
+        [
+            "--log", str(path), "--as-of", "2026-06-30",
+            "--json", "rollup", "--weeks", "6",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    wk = next(w for w in payload["weeks"] if w["week_start"] == WEEK_START.isoformat())
+    assert wk["nutrition_sparse"] is True
+    assert wk["nutrition_coverage_days"] == 2  # 1 meal-day ∪ 1 adherence-day
+    assert "adherence" in wk
+    assert "by_status" in wk["adherence"]
+
+
+def test_recovery_summary_readiness_latest_and_avg() -> None:
+    # Out-of-append-order days prove "latest" is max-by-ts, not last-in-list.
+    events = [
+        _ev("recovery", WEEK_START + timedelta(days=2), readiness=50),  # latest day
+        _ev("recovery", WEEK_START, readiness=60),
+        _ev("recovery", WEEK_START + timedelta(days=1), readiness=30),
+    ]
+    rec = summarize_week(events, week_start=WEEK_START, today=TODAY).recovery
+    assert rec.avg_readiness == pytest.approx((60 + 30 + 50) / 3)
+    assert rec.latest_readiness == 50
+
+
+def test_recovery_summary_readiness_absent_is_none() -> None:
+    events = [_ev("recovery", WEEK_START, soreness=3, notes="ok")]
+    rec = summarize_week(events, week_start=WEEK_START, today=TODAY).recovery
+    assert rec.avg_readiness is None
+    assert rec.latest_readiness is None
+
+
+def test_build_nudge_low_readiness_drives_headline() -> None:
+    week_start = TODAY - timedelta(days=TODAY.weekday())
+    recent = summarize_week(
+        [_ev("recovery", week_start, readiness=30)],
+        week_start=week_start,
+        today=TODAY,
+    )
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=recent,
+        trend=None,
+        today=TODAY,
+    )
+    codes = {f.code for f in nudge.flags}
+    assert "low_readiness" in codes
+    flag = next(f for f in nudge.flags if f.code == "low_readiness")
+    assert flag.severity == 3
+    assert nudge.flags[0].code == "low_readiness"
+    assert nudge.headline == nudge.flags[0].message
+
+
+def test_build_nudge_low_readiness_beats_other_act_flags() -> None:
+    week_start = TODAY - timedelta(days=TODAY.weekday())
+    recent = summarize_week(
+        [_ev("recovery", week_start, readiness=25)],
+        week_start=week_start,
+        today=TODAY,
+    )
+    # ~2 kg loss/week also triggers a sev-3 rate_too_fast flag.
+    start = TODAY - timedelta(days=14)
+    points = [(start + timedelta(days=i), 84.0 - (4.0 * i / 14)) for i in range(15)]
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=recent,
+        trend=_trend(points),
+        today=TODAY,
+    )
+    codes = {f.code for f in nudge.flags}
+    assert {"low_readiness", "rate_too_fast"} <= codes
+    assert nudge.flags[0].code == "low_readiness"  # code sort tie-break
+    assert nudge.headline == nudge.flags[0].message
+
+
+def test_build_nudge_readiness_ok_no_flag() -> None:
+    week_start = TODAY - timedelta(days=TODAY.weekday())
+    recent = summarize_week(
+        [_ev("recovery", week_start, readiness=70)],
+        week_start=week_start,
+        today=TODAY,
+    )
+    nudge = build_nudge(
+        profile=_full_profile(),
+        goals=Goals(target_kg=75.0, strategy="cut"),
+        recent=recent,
+        trend=None,
+        today=TODAY,
+    )
+    assert "low_readiness" not in {f.code for f in nudge.flags}
+
+
+def test_load_and_build_nudge_low_readiness_end_to_end(tmp_path: Path) -> None:
+    week_start = TODAY - timedelta(days=TODAY.weekday())
+    path = _write_log(tmp_path, [_ev("recovery", week_start, readiness=30)])
+    nudge = load_and_build_nudge(
+        log_path=path,
+        profile_path=tmp_path / "nope.md",
+        goals_path=tmp_path / "nope2.md",
+        today=TODAY,
+    )
+    assert nudge.flags[0].code == "low_readiness"
+    assert "back off" in nudge.headline.lower()

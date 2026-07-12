@@ -48,19 +48,28 @@ fields. Validation lives in `tools/schema.py` (the single source of truth).
 | Field | Type | Notes |
 |-------|------|-------|
 | `ts` | string | ISO-8601 timestamp (e.g. `2026-06-09T05:41:00`). Defaults to now on append. |
-| `type` | string | One of the 7 types below. |
+| `type` | string | One of the 8 types below. |
 
-**Event types** (✓ = required, ○ = optional; unknown fields are rejected):
+**Event types** (✓ = required, ○ = optional; unknown fields are rejected).
+Value-level rules (ranges, enums) are enforced after the type check:
 
 | `type` | Fields |
 |--------|--------|
 | `weight` | `kg` ✓ float |
-| `workout` | `kind` ✓ string · `duration_min` ✓ float · `notes` ○ string |
-| `meal` | `kcal` ✓ float · `protein_g` ✓ float · `notes` ○ string |
-| `sleep` | `hours` ✓ float · `quality` ○ int |
-| `steps` | `count` ✓ int |
-| `recovery` | `soreness` ○ int · `stress` ○ int · `notes` ○ string — **at least one required** |
+| `workout` | `kind` ✓ string *(normalized — see below)* · `duration_min` ✓ float · `notes` ○ string |
+| `meal` | `kcal` ✓ float · `protein_g` ✓ float · `notes` ○ string · `estimated` ○ bool *(kcal/protein eyeballed, not measured)* |
+| `sleep` | `hours` ✓ float · `quality` ○ int (1–5) · `source` ○ string *(provenance, e.g. `garmin`)* |
+| `steps` | `count` ✓ int · `source` ○ string |
+| `recovery` | `soreness` ○ int (1–5) · `stress` ○ int (1–5) · `readiness` ○ int (0–100) · `notes` ○ string · `source` ○ string — **at least one of soreness/stress/readiness/notes required** |
+| `adherence` | `status` ✓ string (`on-plan` \| `over` \| `under`) · `notes` ○ string |
 | `note` | `text` ✓ string |
+
+**Workout `kind` normalization.** At log time `kind` is lower-cased and mapped
+to a canonical vocabulary — `{strength, run, cycling, yoga, swim, mobility,
+dance}` — via an alias map (`bike`→`cycling`, `calisthenics`→`strength`,
+`core`→`strength`, `jog`→`run`). Unknown kinds are **accepted as-is** with a
+stderr warning, so the vocabulary can grow without blocking a log. Historical
+rows are stored verbatim; readers may normalize at read time.
 
 Example lines:
 
@@ -102,12 +111,27 @@ python3 tools/cli.py log add weight   --set kg=82 --ts 2026-06-08T07:00:00   # b
 python3 tools/cli.py log list --type weight --since 2026-06-01 --until 2026-06-09
 ```
 
+**`import garmin FILE`** — ingest a Garmin Connect CSV export into `sleep`
+(`hours`, `quality` if a sleep score is present), `steps` (`count`), and
+`recovery` (`readiness`) events tagged `source: "garmin"`. Idempotent: any
+`(type, date)` already in the log (from *any* source) is skipped, so re-running
+is a no-op; imported/skipped counts are printed. An unrecognized-header or
+invalid export fails loudly (exit 2) and writes nothing (all-or-nothing).
+```bash
+python3 tools/cli.py log import garmin ~/Downloads/garmin-sleep.csv
+```
+> The CSV column→field mapping (`tools/garmin.py`, `_GARMIN_METRICS`) is against
+> Garmin's *documented* headers; if a real export differs, correct that one
+> table.
+
 ### 3.2 `metrics` — the numbers (Mifflin-St Jeor, EMA, rate, projection)
 
-Subcommands: `targets` · `trend` · `rate` · `projection` · `report` (all of them).
-"Current weight" resolves as `--weight` → latest logged weigh-in → `profile.md`.
+Subcommands: `targets` · `trend` · `rate` · `projection` · `tdee-observed` ·
+`report` (all of them). "Current weight" resolves as `--weight` → latest logged
+weigh-in → `profile.md`.
 
-Parent flags (precede the subcommand): `--json`, and what-if overrides
+Parent flags (precede the subcommand): `--json`, `--window-days` (default 28,
+used by `tdee-observed`), `--span-days`, and what-if overrides
 `--weight --height --age --sex --activity --target --strategy --protein`
 (plus `--log/--profile/--goals` path overrides).
 
@@ -115,10 +139,22 @@ Parent flags (precede the subcommand): `--json`, and what-if overrides
 python3 tools/cli.py metrics targets              # calorie + macro targets
 python3 tools/cli.py metrics rate                 # observed rate + safety verdict
 python3 tools/cli.py metrics projection           # time-to-goal from trend
+python3 tools/cli.py metrics tdee-observed        # adaptive TDEE from real intake vs trend
 python3 tools/cli.py metrics report --json        # everything, as JSON
 # what-if without touching files:
 python3 tools/cli.py metrics --weight 80 --activity active --strategy cut targets
 ```
+
+**`tdee-observed`** — the *adaptive* TDEE: over a trailing `--window-days`
+window (default 28, clamped to available data) it computes
+`mean(daily kcal on meal-logged days) − (Δ weight-trend kg / days × 7700)`, then
+a suggested calorie target (`observed TDEE × strategy multiplier`). It reports
+the formula (Mifflin) TDEE alongside it and the delta. Requires **≥ 10
+meal-logged days** in the window and a weight trend at both ends; otherwise it
+**refuses** (exit 2) with a message naming what's missing, rather than guessing
+from sparse data. `--json` returns the full structured result. Use it at
+check-ins / plan adaptation to correct a formula TDEE that has drifted from
+reality.
 
 ### 3.3 `report` — weekly rollups + the daily nudge
 
@@ -128,14 +164,21 @@ python3 tools/cli.py report nudge              # compute today's "what now?" to 
 python3 tools/cli.py report today              # same, but (over)writes ~/.trainer/today.md
 ```
 
+`rollup` reports per-week meal-day coverage and, when a full week has fewer than
+4 meal-logged days (meal ∪ adherence events), flags it "too sparse to correlate
+with weight trend" instead of silently trusting the intake numbers.
+`nudge`/`today` surface the latest `readiness`: below 40 they lead with a
+back-off recommendation (recovery overrides training load).
+
 Flags: `--json`, `--as-of YYYY-MM-DD` (default today), `--span-days`.
 
 ### 3.4 Module map
 
 | Module | Role |
 |--------|------|
-| `tools/schema.py` | Event types + validation — the single source of truth. |
-| `tools/log.py` | Append-only writes, typed queries, ts-sorted reads. |
+| `tools/schema.py` | Event types + validation (ranges/enums), workout-kind vocabulary — the single source of truth. |
+| `tools/log.py` | Append-only writes, typed queries, ts-sorted reads, Garmin import. |
+| `tools/garmin.py` | Pure Garmin-CSV → validated events parser (mapping table + duration/score parsers). |
 | `tools/metrics.py` | BMR/TDEE, calorie/macro targets, EMA trend, rate + safety, projection. |
 | `tools/report.py` | Weekly rollups, history summary, daily-nudge composition. |
 | `tools/paths.py` | Resolves `~/.trainer/` (or `$TRAINER_HOME`) and seeds it. |

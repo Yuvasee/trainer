@@ -141,6 +141,12 @@ Allowed enum values (offer these as choices):
 3. Capture a fresh `Current weight` if available (write field + `weight` log event).
 4. Bump `Last reviewed` / `Last re-assessed` dates; suggest re-assess if a trigger fired.
 
+> Lightweight check-in logging (append via `cli.py log`, not profile/goals fields):
+> a Garmin/Whoop **readiness** score → `recovery` event `readiness` (0–100) — or
+> `log import garmin <file>` for a batch; how nutrition went without a full
+> breakdown → an `adherence` event (`status` on-plan/over/under). These feed the
+> nudge/rollup (low readiness → back-off; enough coverage → trust intake).
+
 ## Writing answers — procedure
 
 For each captured answer:

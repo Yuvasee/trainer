@@ -81,17 +81,29 @@ Call whenever the user reports an event. One event per call. The path override
 python3 tools/cli.py log [--log FILE] add <type> --set key=value [--set key=value ...] [--ts ISO8601]
 python3 tools/cli.py log [--log FILE] list [--type <type>] [--since DATE] [--until DATE]
 ```
-Event types & fields (✱ = required; others optional, type-checked if present):
+Event types & fields (✱ = required; others optional, type-checked + range/enum
+checked if present):
 - `weight` — `kg`✱
-- `workout` — `kind`✱`, duration_min`✱`, notes`
-- `meal` — `kcal`✱`, protein_g`✱`, notes`
-- `sleep` — `hours`✱`, quality`
-- `steps` — `count`✱
-- `recovery` — `soreness, stress, notes` (all optional, but log **at least one**)
+- `workout` — `kind`✱`, duration_min`✱`, notes` — `kind` is normalized to a
+  canonical vocabulary (`bike`→`cycling`, `core`/`calisthenics`→`strength`,
+  `jog`→`run`); unknown kinds are accepted with a warning
+- `meal` — `kcal`✱`, protein_g`✱`, notes, estimated` (bool — set when the numbers
+  are eyeballed rather than measured)
+- `sleep` — `hours`✱`, quality` (1–5)`, source`
+- `steps` — `count`✱`, source`
+- `recovery` — `soreness` (1–5)`, stress` (1–5)`, readiness` (0–100, e.g. a
+  Garmin/Whoop score)`, notes, source` — all optional, but log **at least one**
+- `adherence` — `status`✱ (`on-plan` | `over` | `under`)`, notes` — a lightweight
+  "did I stay on plan?" log when a full meal breakdown isn't worth it
 - `note` — `text`✱
 
 Example: `python3 tools/cli.py log add weight --set kg=82.4`
 Custom file: `python3 tools/cli.py log --log /path/log.jsonl add sleep --set hours=7`
+
+**Garmin import.** `python3 tools/cli.py log import garmin FILE` ingests a Garmin
+Connect CSV export into `sleep`/`steps`/`recovery(readiness)` events tagged
+`source: "garmin"`. It's idempotent (skips any `(type, date)` already logged) and
+prints imported/skipped counts, so re-running is safe.
 
 ### `cli.py metrics` — all the numbers (Mifflin-St Jeor, EMA, rate, projection)
 Reads `~/.trainer/log.jsonl` + `profile.md` + `goals.md`. Subcommands:
@@ -99,6 +111,12 @@ Reads `~/.trainer/log.jsonl` + `profile.md` + `goals.md`. Subcommands:
 - `trend` — EMA-smoothed weight trend (day beats noise). Use for "am I trending?"
 - `rate` — observed rate of change + **safety verdict**. Use to check if loss/gain is too fast/stalled.
 - `projection` — time-to-goal from current trend. Use for "when will I hit X?"
+- `tdee-observed` — **adaptive** TDEE from real intake vs weight-trend change over
+  a trailing window (default 28 d, `--window-days`), plus a suggested calorie
+  target. Use at check-ins / plan adaptation to correct a formula TDEE that has
+  drifted from reality. **Needs ≥ 10 meal-logged days + a weight trend** in the
+  window, else it refuses (exit 2) rather than guess — don't lean on it early or
+  through sparse-logging stretches.
 - `report` — all of the above together (aggregate numbers only; this is **not**
   `cli.py report`, which produces prose rollups + the daily nudge).
 
@@ -108,6 +126,7 @@ python3 tools/cli.py metrics [--json] targets
 python3 tools/cli.py metrics [--json] trend
 python3 tools/cli.py metrics [--json] rate
 python3 tools/cli.py metrics [--json] projection
+python3 tools/cli.py metrics [--json] [--window-days N] tdee-observed
 python3 tools/cli.py metrics [--json] report
 ```
 Per-field overrides (`--weight --height --age --sex --activity --target
@@ -124,6 +143,10 @@ python3 tools/cli.py report nudge
 python3 tools/cli.py report today          # regenerate ~/.trainer/today.md
 ```
 `report` degrades gracefully on missing data (records what's missing, never crashes).
+`rollup` flags any week with < 4 meal-logged days as too sparse to trust for
+calorie/trend correlation (so don't over-interpret intake numbers there);
+`nudge`/`today` read the latest `readiness` and lead with a back-off when it's
+below 40 (recovery overrides training load — see "Plan adaptation" / safety).
 
 ---
 

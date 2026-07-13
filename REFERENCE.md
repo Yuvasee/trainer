@@ -77,11 +77,11 @@ Value-level rules (ranges, enums) are enforced after the type check:
 | `type` | Fields |
 |--------|--------|
 | `weight` | `kg` ✓ float |
-| `workout` | `kind` ✓ string *(normalized — see below)* · `duration_min` ✓ float · `notes` ○ string |
+| `workout` | `kind` ✓ string *(normalized — see below)* · `duration_min` ✓ float · `notes` ○ string · `source` ○ string |
 | `meal` | `kcal` ✓ float · `protein_g` ✓ float · `notes` ○ string · `estimated` ○ bool *(kcal/protein eyeballed, not measured)* |
-| `sleep` | `hours` ✓ float · `quality` ○ int (1–5) · `source` ○ string *(provenance, e.g. `garmin`)* |
+| `sleep` | `hours` ✓ float · `quality` ○ int (1–5) · `score` ○ int (0–100, raw device sleep score) · `bedtime` ○ string (24h `HH:MM`) · `wake_time` ○ string (24h `HH:MM`) · `source` ○ string *(provenance, e.g. `garmin`)* |
 | `steps` | `count` ✓ int · `source` ○ string |
-| `recovery` | `soreness` ○ int (1–5) · `stress` ○ int (1–5) · `readiness` ○ int (0–100) · `notes` ○ string · `source` ○ string — **at least one of soreness/stress/readiness/notes required** |
+| `recovery` | `soreness` ○ int (1–5) · `stress` ○ int (1–5) · `readiness` ○ int (0–100) · `hrv` ○ int (ms, 1–300) · `rhr` ○ int (bpm, 20–150) · `body_battery` ○ int (0–100) · `notes` ○ string · `source` ○ string — **at least one non-source field required** |
 | `adherence` | `status` ✓ string (`on-plan` \| `over` \| `under`) · `notes` ○ string |
 | `note` | `text` ✓ string |
 
@@ -134,12 +134,18 @@ python3 tools/cli.py log list --type weight --since 2026-06-01 --until 2026-06-0
 
 **`import garmin FILE`** — ingest a Garmin Connect CSV export into `workout`
 (Activities.csv: kind + duration + real start time), `sleep` (`hours`,
-`quality` if a sleep score is present), `steps` (`count`), and `recovery`
-(`readiness`) events tagged `source: "garmin"`. Idempotent: day-granular types
-skip any `(type, date)` already in the log (from *any* source); workouts skip
-on exact `(type, ts)` — two same-day sessions (e.g. a two-leg bike commute)
-both import, but a *manually* logged twin of a Garmin activity is **not**
-detected (different ts). An unrecognized-header or invalid export fails loudly
+`quality`/`score`, `bedtime`/`wake_time`), `steps` (`count`), and `recovery`
+events tagged `source: "garmin"`. Each daily-sleep row also emits a companion
+`recovery` event carrying the overnight health columns (`hrv`, `rhr`,
+`body_battery`), so nothing valuable in the export is dropped. Idempotent:
+day-granular types skip any `(type, date)` already in the log (from *any*
+source); recovery is field-aware (a manual soreness note doesn't block an
+incoming hrv/readiness row — only same-metric overlap skips); workouts skip on
+exact `(type, ts)` — two same-day sessions (e.g. a two-leg bike commute) both
+import, but a *manually* logged twin of a Garmin activity is **not** detected
+(different ts). After a successful import the source file is archived to
+`<data home>/garmin/` (byte-identical re-archives are skipped; name collisions
+get a numeric suffix). An unrecognized-header or invalid export fails loudly
 (exit 2) and writes nothing (all-or-nothing).
 ```bash
 python3 tools/cli.py log import garmin ~/Downloads/Activities.csv

@@ -93,6 +93,9 @@ class MealEvent(BaseEvent):
 class SleepEvent(BaseEvent):
     hours: float
     quality: NotRequired[int]  # 1-5 subjective
+    score: NotRequired[int]  # 0-100 raw device sleep score (e.g. Garmin)
+    bedtime: NotRequired[str]  # 24-hour "HH:MM" ("01:26" = after midnight)
+    wake_time: NotRequired[str]  # 24-hour "HH:MM"
     source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
 
 
@@ -106,6 +109,9 @@ class RecoveryEvent(BaseEvent):
     soreness: NotRequired[int]  # 1-5
     stress: NotRequired[int]  # 1-5
     readiness: NotRequired[int]  # 0-100 (e.g. a Garmin/whoop readiness score)
+    hrv: NotRequired[int]  # overnight HRV, ms (device-reported)
+    rhr: NotRequired[int]  # resting heart rate, bpm
+    body_battery: NotRequired[int]  # 0-100 (Garmin Body Battery)
     notes: NotRequired[str]
     source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
 
@@ -301,6 +307,15 @@ def _strictly_positive(value: Any) -> str | None:
     return None
 
 
+def _hhmm(value: Any) -> str | None:
+    """A validator asserting a 24-hour ``HH:MM`` clock-time string."""
+    try:
+        datetime.strptime(value, "%H:%M")
+    except (ValueError, TypeError):
+        return "must be a 24-hour HH:MM time, e.g. '23:55' or '01:26'"
+    return None
+
+
 _ONE_TO_FIVE = _in_range(1, 5)
 
 _FIELD_SPECS: dict[EventType, _FieldSpec] = {
@@ -319,8 +334,20 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
     ),
     "sleep": _FieldSpec(
         required={"hours": float},
-        optional={"quality": int, "source": str},
-        constraints={"quality": _ONE_TO_FIVE, "hours": _non_negative},
+        optional={
+            "quality": int,
+            "score": int,
+            "bedtime": str,
+            "wake_time": str,
+            "source": str,
+        },
+        constraints={
+            "quality": _ONE_TO_FIVE,
+            "hours": _non_negative,
+            "score": _in_range(0, 100),
+            "bedtime": _hhmm,
+            "wake_time": _hhmm,
+        },
     ),
     "steps": _FieldSpec(
         required={"count": int},
@@ -333,14 +360,22 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
             "soreness": int,
             "stress": int,
             "readiness": int,
+            "hrv": int,
+            "rhr": int,
+            "body_battery": int,
             "notes": str,
             "source": str,
         },
-        require_any=frozenset({"soreness", "stress", "readiness", "notes"}),
+        require_any=frozenset(
+            {"soreness", "stress", "readiness", "hrv", "rhr", "body_battery", "notes"}
+        ),
         constraints={
             "soreness": _ONE_TO_FIVE,
             "stress": _ONE_TO_FIVE,
             "readiness": _in_range(0, 100),
+            "hrv": _in_range(1, 300),
+            "rhr": _in_range(20, 150),
+            "body_battery": _in_range(0, 100),
         },
     ),
     "adherence": _FieldSpec(

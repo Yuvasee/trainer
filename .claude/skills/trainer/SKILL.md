@@ -101,13 +101,17 @@ Example: `python3 tools/cli.py log add weight --set kg=82.4`
 Custom file: `python3 tools/cli.py log --log /path/log.jsonl add sleep --set hours=7`
 
 **Garmin import.** `python3 tools/cli.py log import garmin FILE` ingests a Garmin
-Connect CSV export into `workout` (Activities.csv), `sleep`, `steps`, or
-`recovery(readiness)` events tagged `source: "garmin"`. Idempotent and safe to
-re-run: day-granular types dedup on `(type, date)`, workouts on exact start time
-(two same-day sessions both import). Watch for double-counting when a session was
-ALSO logged manually — prefer one source per data type. Weekly-aggregate report
-exports (1-year zoom) are rejected with a re-export hint; ask for a daily-zoom
-(7-day view) export.
+Connect CSV export into `workout` (Activities.csv), `sleep` (incl. raw `score`,
+`bedtime`, `wake_time`), `steps`, or `recovery` events tagged `source: "garmin"`.
+Daily-sleep rows also emit a companion `recovery` event with `hrv`/`rhr`/
+`body_battery` — the overnight health signals. Idempotent and safe to re-run:
+day-granular types dedup on `(type, date)`, recovery per-field (manual soreness
+never blocks incoming hrv/readiness), workouts on exact start time (two same-day
+sessions both import). Watch for double-counting when a session was ALSO logged
+manually — prefer one source per data type. The source CSV is auto-archived to
+`<data home>/garmin/` after import. Weekly-aggregate report exports (1-year
+zoom) are rejected with a re-export hint; ask for a daily-zoom (7-day view)
+export.
 
 ### `cli.py metrics` — all the numbers (Mifflin-St Jeor, EMA, rate, projection)
 Reads `~/.trainer/log.jsonl` + `profile.md` + `goals.md`. Subcommands:

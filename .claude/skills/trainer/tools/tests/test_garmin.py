@@ -229,12 +229,21 @@ def test_parse_sleep_daily_real_format(tmp_path: Path) -> None:
         "2026-07-11,79,50,61,--,14.97,53,Fair,7h 33min,12:59 AM,9:20 AM\n".encode()
     )
     events = parse_garmin_export(csv_path)
-    assert len(events) == 2  # not-worn 06-22 row skipped
+    # 2 worn nights x (sleep + companion recovery); not-worn 06-22 row skipped.
+    assert [ev["type"] for ev in events] == ["sleep", "recovery", "sleep", "recovery"]
     first = events[0]
-    assert first["type"] == "sleep"
     assert first["ts"] == "2026-07-12T12:00:00"
     assert first["hours"] == round(6 + 6 / 60, 2)  # type: ignore[typeddict-item]
+    assert first["score"] == 64  # type: ignore[typeddict-item]
     assert 1 <= first["quality"] <= 5  # type: ignore[typeddict-item]
+    assert first["bedtime"] == "01:26"  # type: ignore[typeddict-item]
+    assert first["wake_time"] == "07:34"  # type: ignore[typeddict-item]
+    companion = events[1]
+    assert companion["ts"] == "2026-07-12T12:00:00"
+    assert companion["hrv"] == 54  # type: ignore[typeddict-item]
+    assert companion["rhr"] == 46  # type: ignore[typeddict-item]
+    assert companion["body_battery"] == 63  # type: ignore[typeddict-item]
+    assert companion["source"] == "garmin"  # type: ignore[typeddict-item]
 
 
 def _activities_csv(path: Path) -> Path:
@@ -287,7 +296,7 @@ def test_import_appends_events_with_source(
     log = tmp_path / "log.jsonl"
     rc = _import(log, _sleep_csv(tmp_path / "sleep.csv"))
     assert rc == 0
-    assert capsys.readouterr().out.strip() == "imported 2, skipped 0"
+    assert capsys.readouterr().out.strip().splitlines()[0] == "imported 2, skipped 0"
     events = read_events(log)
     assert len(events) == 2
     assert all(ev["type"] == "sleep" for ev in events)
@@ -303,7 +312,7 @@ def test_reimport_is_noop(
     capsys.readouterr()
     before = log.read_bytes()
     assert _import(log, sleep) == 0
-    assert capsys.readouterr().out.strip() == "imported 0, skipped 2"
+    assert capsys.readouterr().out.strip().splitlines()[0] == "imported 0, skipped 2"
     assert log.read_bytes() == before  # append-only: second run wrote nothing
 
 
@@ -323,7 +332,7 @@ Date,Total Sleep,Sleep Score
 """,
     )
     assert _import(log, three_day) == 0
-    assert capsys.readouterr().out.strip() == "imported 2, skipped 1"
+    assert capsys.readouterr().out.strip().splitlines()[0] == "imported 2, skipped 1"
     dates = sorted({ev["ts"][:10] for ev in read_events(log)})
     assert dates == ["2026-07-08", "2026-07-09", "2026-07-10", "2026-07-11"]
 
@@ -338,7 +347,7 @@ def test_dedup_blocks_manual_same_day_any_source(
     before = log.read_bytes()
     # Garmin sleep CSV covers 07-08 (blocked) and 07-09 (new).
     assert _import(log, _sleep_csv(tmp_path / "sleep.csv")) == 0
-    assert capsys.readouterr().out.strip() == "imported 1, skipped 1"
+    assert capsys.readouterr().out.strip().splitlines()[0] == "imported 1, skipped 1"
     assert log.read_bytes().startswith(before)  # manual line untouched
     sleeps = read_events(log, types="sleep")
     assert manual in sleeps
@@ -358,7 +367,7 @@ def test_readiness_import_not_blocked_by_manual_soreness_only(
     )
     rc = _import(log, _readiness_csv(tmp_path / "readiness.csv"))
     assert rc == 0
-    assert capsys.readouterr().out.strip() == "imported 2, skipped 0"
+    assert capsys.readouterr().out.strip().splitlines()[0] == "imported 2, skipped 0"
     recovery_events = read_events(log, types="recovery")
     assert len(recovery_events) == 3  # manual soreness-only + 2 garmin readiness
     assert manual in recovery_events
@@ -380,7 +389,7 @@ def test_readiness_reimport_after_manual_soreness_is_idempotent(
     # Re-importing the same Garmin file must now be a no-op: readiness for
     # both days is already on record.
     assert _import(log, readiness_csv) == 0
-    assert capsys.readouterr().out.strip() == "imported 0, skipped 2"
+    assert capsys.readouterr().out.strip().splitlines()[0] == "imported 0, skipped 2"
     assert log.read_bytes() == before
 
 
@@ -410,7 +419,7 @@ def test_import_activities_keeps_two_same_day_workouts(
     log.touch()
     activities = _activities_csv(tmp_path / "Activities.csv")
     assert _import(log, activities) == 0
-    assert capsys.readouterr().out.strip() == "imported 4, skipped 0"
+    assert capsys.readouterr().out.strip().splitlines()[0] == "imported 4, skipped 0"
     days = [ev["ts"][:10] for ev in read_events(path=log)]
     assert days.count("2026-07-12") == 2
 
@@ -425,7 +434,7 @@ def test_import_activities_reimport_is_noop(
     capsys.readouterr()
     before = log.read_bytes()
     assert _import(log, activities) == 0
-    assert capsys.readouterr().out.strip() == "imported 0, skipped 4"
+    assert capsys.readouterr().out.strip().splitlines()[0] == "imported 0, skipped 4"
     assert log.read_bytes() == before
 
 
@@ -443,4 +452,70 @@ def test_import_activities_not_blocked_by_manual_same_day_workout(
     )
     activities = _activities_csv(tmp_path / "Activities.csv")
     assert _import(log, activities) == 0
-    assert capsys.readouterr().out.strip() == "imported 4, skipped 0"
+    assert capsys.readouterr().out.strip().splitlines()[0] == "imported 4, skipped 0"
+
+
+def test_import_hrv_not_blocked_by_manual_soreness(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Field-aware recovery dedup: a manual soreness-only entry on 07-12 must
+    # not shadow the incoming garmin hrv/rhr/body_battery companion — but a
+    # re-import (same fields) must skip.
+    log = tmp_path / "log.jsonl"
+    append_event(
+        new_event("recovery", ts="2026-07-12T08:00:00", soreness=3), log
+    )
+    csv_path = tmp_path / "sleep.csv"
+    csv_path.write_bytes(
+        "﻿Sleep Score 4 Weeks,Score,Resting Heart Rate,Body Battery,"
+        "HRV Status,Duration,Bedtime,Wake Time\n"
+        "2026-07-12,64,46,63,54,6h 6min,1:26 AM,7:34 AM\n".encode()
+    )
+    assert _import(log, csv_path) == 0
+    out = capsys.readouterr().out.strip().splitlines()[0]
+    assert out == "imported 2, skipped 0"  # sleep + recovery both land
+    recs = [ev for ev in read_events(path=log) if ev["type"] == "recovery"]
+    assert len(recs) == 2  # manual soreness + garmin hrv companion
+    # Re-import: everything skips (sleep by (type,date), recovery by fields).
+    capsys.readouterr()
+    assert _import(log, csv_path) == 0
+    assert (
+        capsys.readouterr().out.strip().splitlines()[0] == "imported 0, skipped 2"
+    )
+
+
+def test_parse_sleep_non_numeric_hrv_status_skipped(tmp_path: Path) -> None:
+    # Some devices report HRV Status as a word ("Balanced") — the field is
+    # dropped, the rest of the companion still imports, nothing aborts.
+    csv_path = tmp_path / "sleep.csv"
+    csv_path.write_bytes(
+        "﻿Sleep Score 4 Weeks,Score,Resting Heart Rate,Body Battery,"
+        "HRV Status,Duration\n"
+        "2026-07-12,64,46,63,Balanced,6h 6min\n".encode()
+    )
+    events = parse_garmin_export(csv_path)
+    companion = events[1]
+    assert "hrv" not in companion
+    assert companion["rhr"] == 46  # type: ignore[typeddict-item]
+
+
+def test_import_archives_source_next_to_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = tmp_path / "log.jsonl"
+    log.touch()
+    csv_path = _steps_csv(tmp_path / "Steps.csv")
+    assert _import(log, csv_path) == 0
+    out = capsys.readouterr().out
+    archived = tmp_path / "garmin" / "Steps.csv"
+    assert archived.exists()
+    assert archived.read_bytes() == csv_path.read_bytes()
+    assert f"archived source -> {archived}" in out
+    # Byte-identical re-import: no duplicate archive copy.
+    assert _import(log, csv_path) == 0
+    assert list((tmp_path / "garmin").iterdir()) == [archived]
+    # Same name, different content: gets a numeric suffix, not overwritten.
+    csv_path.write_text("Date,Actual\n2026-07-20,1234\n", encoding="utf-8")
+    assert _import(log, csv_path) == 0
+    names = sorted(p.name for p in (tmp_path / "garmin").iterdir())
+    assert names == ["Steps-2.csv", "Steps.csv"]

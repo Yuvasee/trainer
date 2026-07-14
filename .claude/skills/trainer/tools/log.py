@@ -275,7 +275,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
     log = _path_arg(args)
     existing_events = read_events(path=log)
     existing = _existing_type_date_keys(existing_events)
-    readiness_dates = _existing_recovery_readiness_dates(existing_events)
+    recovery_fields = _existing_recovery_fields_by_day(existing_events)
     workout_ts = {ev["ts"] for ev in existing_events if ev["type"] == "workout"}
     imported = skipped = 0
     for ev in parsed:
@@ -290,12 +290,13 @@ def _cmd_import(args: argparse.Namespace) -> int:
             if ev["ts"] in workout_ts:
                 skipped += 1
                 continue
-        elif etype == "recovery" and ev.get("readiness") is not None:
-            # Field-aware dedup: a same-day manual recovery row without a
-            # readiness value (e.g. soreness-only) must not block the Garmin
-            # readiness row from a separate import — only skip once a
-            # readiness value for that day is already on record.
-            if day in readiness_dates:
+        elif etype == "recovery":
+            # Field-aware dedup: recovery events are a grab-bag of optional
+            # metrics (soreness, readiness, hrv, rhr, body_battery, ...), so a
+            # same-day manual row must only block an import when they actually
+            # carry the SAME metric — a soreness-only note must not shadow an
+            # incoming hrv/readiness row, but re-imports (full overlap) skip.
+            if _recovery_data_fields(ev) & recovery_fields.get(day, set()):
                 skipped += 1
                 continue
         elif (etype, day) in existing:
@@ -305,10 +306,13 @@ def _cmd_import(args: argparse.Namespace) -> int:
         existing.add((etype, day))
         if etype == "workout":
             workout_ts.add(ev["ts"])
-        if etype == "recovery" and ev.get("readiness") is not None:
-            readiness_dates.add(day)
+        if etype == "recovery":
+            recovery_fields.setdefault(day, set()).update(_recovery_data_fields(ev))
         imported += 1
+    archived = _archive_import_source(Path(args.file), log)
     print(f"imported {imported}, skipped {skipped}")
+    if archived is not None:
+        print(f"archived source -> {archived}")
     return 0
 
 
@@ -317,18 +321,51 @@ def _existing_type_date_keys(events: Iterable[Event]) -> set[tuple[str, str]]:
     return {(ev["type"], ev["ts"][:10]) for ev in events}
 
 
-def _existing_recovery_readiness_dates(events: Iterable[Event]) -> set[str]:
-    """Days that already carry a recovery event with a ``readiness`` value.
+# Envelope/free-text keys that never participate in recovery field-overlap dedup.
+_RECOVERY_NON_DATA_KEYS = frozenset({"ts", "type", "source", "notes"})
 
-    Used to field-aware-dedup Garmin readiness imports: a same-day manual
-    recovery event that only logged e.g. soreness must not shadow an
-    incoming readiness row (see :func:`_cmd_import`).
+
+def _recovery_data_fields(event: Event) -> set[str]:
+    """The metric fields a recovery event actually carries (dedup key)."""
+    return set(event) - _RECOVERY_NON_DATA_KEYS
+
+
+def _existing_recovery_fields_by_day(
+    events: Iterable[Event],
+) -> dict[str, set[str]]:
+    """Map ``YYYY-MM-DD`` -> union of recovery metric fields already on record."""
+    by_day: dict[str, set[str]] = {}
+    for ev in events:
+        if ev["type"] == "recovery":
+            by_day.setdefault(ev["ts"][:10], set()).update(_recovery_data_fields(ev))
+    return by_day
+
+
+def _archive_import_source(src: Path, log: Path | None) -> Path | None:
+    """Copy an imported export into ``<log dir>/garmin/`` for provenance.
+
+    The archive lives next to the log it fed, so path overrides (tests, custom
+    homes) archive alongside their own log rather than in the real data home.
+    Identical already-archived content is skipped; a name collision with
+    different content gets a numeric suffix. Archiving is best-effort — a copy
+    failure warns on stderr but never fails the import itself.
     """
-    return {
-        ev["ts"][:10]
-        for ev in events
-        if ev["type"] == "recovery" and ev.get("readiness") is not None  # type: ignore[typeddict-item]
-    }
+    dest_dir = resolve_log_path(log).parent / "garmin"
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        content = src.read_bytes()
+        dest = dest_dir / src.name
+        counter = 2
+        while dest.exists():
+            if dest.read_bytes() == content:
+                return dest  # already archived, byte-identical
+            dest = dest_dir / f"{src.stem}-{counter}{src.suffix}"
+            counter += 1
+        dest.write_bytes(content)
+        return dest
+    except OSError as exc:
+        print(f"warning: could not archive {src}: {exc}", file=sys.stderr)
+        return None
 
 
 def _path_arg(args: argparse.Namespace) -> Path | None:

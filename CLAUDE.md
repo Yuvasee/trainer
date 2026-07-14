@@ -93,19 +93,22 @@ back programmatically. Full call signatures in SKILL.md.
   vocabulary — `bike`→`cycling`, `core`/`calisthenics`→`strength`, `jog`→`run`;
   unknown kinds warn but log),
   `meal {**kcal**, **protein_g**, notes, estimated}` (`estimated` bool = eyeballed
-  numbers), `sleep {**hours**, quality (1–5), source}`,
+  numbers), `sleep {**hours**, quality (1–5), score (0–100), bedtime ("HH:MM"),
+  wake_time ("HH:MM"), source}`,
   `steps {**count**, source}`,
-  `recovery {soreness (1–5), stress (1–5), readiness (0–100), notes, source}`
-  (all optional but log ≥ 1),
+  `recovery {soreness (1–5), stress (1–5), readiness (0–100), hrv (ms),
+  rhr (bpm), body_battery (0–100), notes, source}` (all optional but log ≥ 1),
   `adherence {**status** = on-plan|over|under, notes}` (lightweight on-plan log),
   `note {**text**}`. Schema in `tools/schema.py`. Path override is the
   parent arg `--log` (alias `--path`), **before** the subcommand, e.g.
   `python3 tools/cli.py log --log /path/log.jsonl add weight --set kg=80`.
   `cli.py log import garmin <file>` ingests a Garmin CSV export into `workout`
-  (Activities.csv, real start times), `sleep`, `steps`, or `recovery(readiness)`
-  events tagged `source: "garmin"`, idempotently (day-granular types dedup on
-  `(type, date)`; workouts on exact ts). Weekly-aggregate report exports are
-  rejected with a daily-zoom re-export hint.
+  (Activities.csv, real start times), `sleep` (+score/bedtime/wake_time), `steps`,
+  or `recovery` events tagged `source: "garmin"`; daily-sleep rows also emit a
+  companion `recovery` with hrv/rhr/body_battery. Idempotent (day-granular types
+  dedup on `(type, date)`; recovery per-field; workouts on exact ts); the source
+  CSV is auto-archived to `<data home>/garmin/`. Weekly-aggregate report exports
+  are rejected with a daily-zoom re-export hint.
 - `cli.py metrics` — `targets` / `trend` / `rate` / `projection` /
   `tdee-observed` / `report` (Mifflin-St Jeor BMR/TDEE, goal calories+macros, EMA
   trend, rate-safety verdict, time-to-goal, and an **adaptive** TDEE from real

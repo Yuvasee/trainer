@@ -23,7 +23,12 @@ files start with a UTF-8 BOM and use ``--`` for missing values):
   report zoom (``Sleep Score 4 Weeks`` …) so the FIRST column is the date
   fallback (``"*"`` alias); ``Duration`` (``6h 6min``; ``Total Sleep``/``Sleep
   Duration``/``7:32`` also accepted) → ``hours``; ``Score`` (0-100; ``Sleep
-  Score`` too) → ``quality`` 1-5. Not-worn days are all-``--`` rows and are
+  Score`` too) → raw ``score`` + derived ``quality`` 1-5; ``Bedtime``/``Wake
+  Time`` (``1:26 AM``) → 24-hour ``bedtime``/``wake_time``. Each row ALSO
+  emits a companion ``recovery`` event from the overnight health columns —
+  ``HRV Status`` → ``hrv``, ``Resting Heart Rate`` → ``rhr``, ``Body
+  Battery`` → ``body_battery`` — when numeric (word values like ``Balanced``
+  are skipped, not errors). Not-worn days are all-``--`` rows and are
   skipped. The 1-year report export instead carries ``Avg Score/Avg
   Duration/...`` weekly averages — any non-activity file with ``Avg *``
   headers is rejected with a re-export hint.
@@ -82,14 +87,15 @@ def parse_garmin_export(path: Path, *, source: str = "garmin") -> list[Event]:
         norm = {_norm_header(k): (v or "") for k, v in row.items()}
         if _row_is_blank(norm, spec):
             continue
-        ev = spec.build(norm, spec)
-        ev["source"] = source
-        try:
-            events.append(validate_event(ev))
-        except Exception as exc:  # SchemaError et al. -> uniform CLI-friendly error
-            raise GarminParseError(
-                f"{path}: invalid {spec.etype} row {row!r}: {exc}"
-            ) from exc
+        built = spec.build(norm, spec)
+        for ev in built if isinstance(built, list) else [built]:
+            ev["source"] = source
+            try:
+                events.append(validate_event(ev))
+            except Exception as exc:  # SchemaError et al. -> CLI-friendly error
+                raise GarminParseError(
+                    f"{path}: invalid {spec.etype} row {row!r}: {exc}"
+                ) from exc
     if spec.etype == "steps":
         _reject_weekly_spacing(path, events)
     return events
@@ -110,19 +116,50 @@ class _MetricSpec:
     etype: EventType
     date_aliases: tuple[str, ...]
     value_aliases: tuple[str, ...]
-    build: Callable[[dict[str, str], _MetricSpec], dict[str, Any]]
+    build: Callable[
+        [dict[str, str], _MetricSpec], dict[str, Any] | list[dict[str, Any]]
+    ]
 
 
-def _build_sleep(row: dict[str, str], spec: _MetricSpec) -> dict[str, Any]:
-    ev: dict[str, Any] = {
+def _build_sleep(row: dict[str, str], spec: _MetricSpec) -> list[dict[str, Any]]:
+    """One daily sleep row -> a sleep event + a companion recovery event.
+
+    The real daily sleep export carries overnight health columns (HRV, resting
+    HR, Body Battery) that belong on a ``recovery`` event, not on ``sleep`` —
+    emit both so nothing valuable is dropped. The companion is only emitted
+    when at least one of its fields is present and numeric (``HRV Status`` can
+    be the word "Balanced" on some devices — skipped, not an error).
+    """
+    ts = _noon(_row_date(row, spec))
+    sleep_ev: dict[str, Any] = {
         "type": "sleep",
-        "ts": _noon(_row_date(row, spec)),
+        "ts": ts,
         "hours": _parse_duration_h(_row_value(row, spec)),
     }
-    score = _row_opt(row, ("Sleep Score", "Score"))
-    if score:
-        ev["quality"] = _score_to_quality(_parse_int(score))
-    return ev
+    score = _parse_int_opt(_row_opt(row, ("Sleep Score", "Score")))
+    if score is not None:
+        sleep_ev["score"] = score
+        sleep_ev["quality"] = _score_to_quality(score)
+    bedtime = _parse_clock_opt(_row_opt(row, ("Bedtime",)))
+    if bedtime is not None:
+        sleep_ev["bedtime"] = bedtime
+    wake = _parse_clock_opt(_row_opt(row, ("Wake Time",)))
+    if wake is not None:
+        sleep_ev["wake_time"] = wake
+
+    recovery_ev: dict[str, Any] = {"type": "recovery", "ts": ts}
+    for field_name, aliases in (
+        ("hrv", ("HRV Status", "HRV")),
+        ("rhr", ("Resting Heart Rate", "RHR")),
+        ("body_battery", ("Body Battery",)),
+    ):
+        value = _parse_int_opt(_row_opt(row, aliases))
+        if value is not None:
+            recovery_ev[field_name] = value
+
+    if len(recovery_ev) > 2:  # more than the type+ts envelope
+        return [sleep_ev, recovery_ev]
+    return [sleep_ev]
 
 
 def _build_steps(row: dict[str, str], spec: _MetricSpec) -> dict[str, Any]:
@@ -418,6 +455,37 @@ def _parse_int(text: str) -> int:
         return int(round(float(raw)))
     except ValueError as exc:
         raise GarminParseError(f"unparseable number {text!r}") from exc
+
+
+def _parse_int_opt(text: str | None) -> int | None:
+    """Best-effort int for optional cells: ``None`` for missing or non-numeric.
+
+    Unlike :func:`_parse_int` this never raises — some optional columns carry
+    words instead of numbers on other devices/locales (e.g. ``HRV Status:
+    Balanced``), and dropping them beats aborting the whole import.
+    """
+    if text is None:
+        return None
+    try:
+        return int(round(float(text.strip().replace(",", ""))))
+    except ValueError:
+        return None
+
+
+def _parse_clock_opt(text: str | None) -> str | None:
+    """Parse a Garmin clock cell like ``1:26 AM`` to 24-hour ``HH:MM``.
+
+    Returns ``None`` for missing/unparseable cells (optional field — never
+    aborts the import).
+    """
+    if text is None:
+        return None
+    for fmt in ("%I:%M %p", "%H:%M"):
+        try:
+            return datetime.strptime(text.strip(), fmt).strftime("%H:%M")
+        except ValueError:
+            continue
+    return None
 
 
 def _score_to_quality(score: int) -> int:

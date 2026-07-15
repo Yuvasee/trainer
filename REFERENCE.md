@@ -150,6 +150,24 @@ get a numeric suffix). An unrecognized-header or invalid export fails loudly
 ```bash
 python3 tools/cli.py log import garmin ~/Downloads/Activities.csv
 ```
+
+**`garmin_sync.py` — daily API sync (optional).** Instead of manual CSV
+exports, `tools/garmin_sync.py` pulls the last N days straight from Garmin
+Connect's *unofficial* API (third-party `garminconnect` package — kept out of
+`cli.py` so the core skill stays stdlib-only): sleep (hours/score/bedtime/
+wake), steps, HRV, resting HR, Body Battery, Training Readiness, activities.
+Events flow through the same `import_events` dedup gate as the CSV importer,
+so daily re-runs and manual-log overlap are safe.
+```bash
+uv run --with garminconnect python3 tools/garmin_sync.py login   # one-time, MFA ok
+uv run --with garminconnect python3 tools/garmin_sync.py sync [--days N] [--no-activities] [--dry-run]
+```
+Tokens cache in `<data home>/.garmin-tokens` (gitignore it in a data-home
+backup repo) and auto-refresh, so `sync` runs headless — schedule it with
+cron/launchd. Unattended-job resilience: per-endpoint fetch failures and
+schema-invalid events warn + skip instead of aborting; `--dry-run` prints the
+built events for shape verification. Caveat: the unofficial API breaks
+occasionally (twice in 2026) — the CSV import above is the fallback.
 > Verified against real exports (2026-07-12): Activities.csv plus daily-zoom
 > Sleep and Steps reports all import (sleep's date column is named after the
 > report zoom — the first column is used; not-worn days are all-`--` rows and

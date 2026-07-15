@@ -113,6 +113,16 @@ manually — prefer one source per data type. The source CSV is auto-archived to
 zoom) are rejected with a re-export hint; ask for a daily-zoom (7-day view)
 export.
 
+**Garmin API sync (optional, automated).** `uv run --with garminconnect python3
+tools/garmin_sync.py sync [--days N]` pulls sleep/steps/HRV/RHR/Body Battery/
+Training Readiness/activities straight from Garmin Connect (unofficial API;
+one-time interactive `login` first, tokens cached under `<data home>/
+.garmin-tokens`). Same dedup gate as the CSV import — re-runs are no-ops. If a
+daily job is scheduled (launchd/cron), the log grows on its own: check
+`log list --since ...` before assuming data is missing, and treat sync failures
+(see `<data home>/garmin/sync.log`) as "fall back to CSV import", not as a
+reason to hand-transcribe.
+
 ### `cli.py metrics` — all the numbers (Mifflin-St Jeor, EMA, rate, projection)
 Reads `~/.trainer/log.jsonl` + `profile.md` + `goals.md`. Subcommands:
 - `targets` — BMR/TDEE + goal calorie & macro targets. Use for "how much should I eat?"

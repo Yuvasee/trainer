@@ -108,7 +108,11 @@ back programmatically. Full call signatures in SKILL.md.
   companion `recovery` with hrv/rhr/body_battery. Idempotent (day-granular types
   dedup on `(type, date)`; recovery per-field; workouts on exact ts); the source
   CSV is auto-archived to `<data home>/garmin/`. Weekly-aggregate report exports
-  are rejected with a daily-zoom re-export hint.
+  are rejected with a daily-zoom re-export hint. `tools/garmin_sync.py` (optional,
+  needs `garminconnect` via `uv run --with garminconnect`) syncs the same data +
+  HRV/RHR/Body Battery/Training Readiness straight from the unofficial Connect
+  API through the same dedup gate; one-time `login`, then headless daily `sync`
+  (launchd).
 - `cli.py metrics` — `targets` / `trend` / `rate` / `projection` /
   `tdee-observed` / `report` (Mifflin-St Jeor BMR/TDEE, goal calories+macros, EMA
   trend, rate-safety verdict, time-to-goal, and an **adaptive** TDEE from real

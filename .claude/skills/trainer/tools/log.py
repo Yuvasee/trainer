@@ -83,6 +83,57 @@ def log_event(
     return append_event(event, path=path)
 
 
+def import_events(
+    parsed: Iterable[Event], path: Path | None = None
+) -> tuple[int, int]:
+    """Append externally-sourced events with idempotent dedup; return counts.
+
+    The shared import gate used by both the CSV import CLI and the API sync
+    tool. Dedup rules, per event type:
+
+    - **workout** — exact ``(type, ts)``: multiple workouts per day are normal
+      (e.g. a two-leg bike commute), so day-granular dedup would drop real
+      sessions; device start times are stable, so re-imports skip. NB: a
+      manually logged session has a different ts and is NOT deduped against
+      its device twin.
+    - **recovery** — field-aware: recovery events are a grab-bag of optional
+      metrics (soreness, readiness, hrv, rhr, body_battery, ...), so a
+      same-day row only blocks an import when they carry the SAME metric — a
+      manual soreness note must not shadow an incoming hrv/readiness row, but
+      re-imports (full overlap) skip.
+    - everything else — ``(type, YYYY-MM-DD)``, source-agnostic.
+
+    Returns ``(imported, skipped)``.
+    """
+    existing_events = read_events(path=path)
+    existing = _existing_type_date_keys(existing_events)
+    recovery_fields = _existing_recovery_fields_by_day(existing_events)
+    workout_ts = {ev["ts"] for ev in existing_events if ev["type"] == "workout"}
+    imported = skipped = 0
+    for ev in parsed:
+        day = ev["ts"][:10]
+        etype = ev["type"]
+        if etype == "workout":
+            if ev["ts"] in workout_ts:
+                skipped += 1
+                continue
+        elif etype == "recovery":
+            if _recovery_data_fields(ev) & recovery_fields.get(day, set()):
+                skipped += 1
+                continue
+        elif (etype, day) in existing:
+            skipped += 1
+            continue
+        append_event(ev, path=path)  # re-validated on the append path
+        existing.add((etype, day))
+        if etype == "workout":
+            workout_ts.add(ev["ts"])
+        if etype == "recovery":
+            recovery_fields.setdefault(day, set()).update(_recovery_data_fields(ev))
+        imported += 1
+    return imported, skipped
+
+
 # ---------------------------------------------------------------------------
 # Public API — read
 # ---------------------------------------------------------------------------
@@ -273,42 +324,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
         return 2
 
     log = _path_arg(args)
-    existing_events = read_events(path=log)
-    existing = _existing_type_date_keys(existing_events)
-    recovery_fields = _existing_recovery_fields_by_day(existing_events)
-    workout_ts = {ev["ts"] for ev in existing_events if ev["type"] == "workout"}
-    imported = skipped = 0
-    for ev in parsed:
-        day = ev["ts"][:10]
-        etype = ev["type"]
-        if etype == "workout":
-            # Multiple workouts per day are normal (e.g. a two-leg bike
-            # commute), so day-granular dedup would drop real sessions.
-            # Garmin start times are stable, so exact-ts dedup keeps
-            # re-imports idempotent. NB: a manually logged session has a
-            # different ts and is NOT deduped against its Garmin twin.
-            if ev["ts"] in workout_ts:
-                skipped += 1
-                continue
-        elif etype == "recovery":
-            # Field-aware dedup: recovery events are a grab-bag of optional
-            # metrics (soreness, readiness, hrv, rhr, body_battery, ...), so a
-            # same-day manual row must only block an import when they actually
-            # carry the SAME metric — a soreness-only note must not shadow an
-            # incoming hrv/readiness row, but re-imports (full overlap) skip.
-            if _recovery_data_fields(ev) & recovery_fields.get(day, set()):
-                skipped += 1
-                continue
-        elif (etype, day) in existing:
-            skipped += 1
-            continue
-        append_event(ev, path=log)  # re-validated on the append path
-        existing.add((etype, day))
-        if etype == "workout":
-            workout_ts.add(ev["ts"])
-        if etype == "recovery":
-            recovery_fields.setdefault(day, set()).update(_recovery_data_fields(ev))
-        imported += 1
+    imported, skipped = import_events(parsed, path=log)
     archived = _archive_import_source(Path(args.file), log)
     print(f"imported {imported}, skipped {skipped}")
     if archived is not None:

@@ -182,3 +182,30 @@ def test_sync_events_flow_through_shared_dedup(tmp_path: Path) -> None:
     assert (imported, skipped) == (0, 2)
     recs = [ev for ev in read_events(path=log) if ev["type"] == "recovery"]
     assert len(recs) == 2  # manual + garmin, no duplicates
+
+
+def test_steps_events_excludes_accumulating_today() -> None:
+    rows = [
+        {"calendarDate": "2026-07-14", "totalSteps": 9842},
+        {"calendarDate": "2026-07-15", "totalSteps": 51},  # today, partial
+        {"calendarDate": "2026-07-16", "totalSteps": 10},  # future-ish, excluded
+    ]
+    events = steps_events(rows, before="2026-07-15")
+    assert [ev["ts"][:10] for ev in events] == ["2026-07-14"]
+
+
+def test_workout_events_since_drops_pre_handover_activities() -> None:
+    rows = [
+        {
+            "startTimeLocal": "2026-07-14 07:06:15",
+            "duration": 1889.0,
+            "activityType": {"typeKey": "running"},
+        },
+        {
+            "startTimeLocal": "2026-07-15 09:00:00",
+            "duration": 1200.0,
+            "activityType": {"typeKey": "cycling"},
+        },
+    ]
+    events = workout_events(rows, since="2026-07-15")
+    assert [ev["ts"] for ev in events] == ["2026-07-15T09:00:00"]

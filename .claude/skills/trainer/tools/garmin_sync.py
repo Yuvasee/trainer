@@ -77,6 +77,14 @@ def main(argv: list[str] | None = None) -> int:
         "--no-activities", action="store_true", help="skip workout import"
     )
     p_sync.add_argument(
+        "--activities-since",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="only import activities from this date on (the day the device "
+        "took over workout logging — earlier manual entries have different "
+        "timestamps and would duplicate)",
+    )
+    p_sync.add_argument(
         "--dry-run",
         action="store_true",
         help="print built events as JSON lines; append nothing",
@@ -154,13 +162,24 @@ def day_events(
     return events
 
 
-def steps_events(daily_steps: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Map ``get_daily_steps`` rows -> steps events (rows without data skipped)."""
+def steps_events(
+    daily_steps: list[dict[str, Any]] | None, *, before: str | None = None
+) -> list[dict[str, Any]]:
+    """Map ``get_daily_steps`` rows -> steps events (rows without data skipped).
+
+    ``before`` (ISO date) excludes that day and later — the sync passes today,
+    because today's count is still accumulating and importing the partial
+    value would let the ``(type, date)`` dedup block the real total forever.
+    Steps is the only synced metric that grows all day; sleep/HRV/RHR/Body
+    Battery/readiness are complete by the morning run.
+    """
     events: list[dict[str, Any]] = []
     for row in daily_steps or []:
         day = row.get("calendarDate")
         count = _int(row.get("totalSteps"))
-        if isinstance(day, str) and count is not None and count > 0:
+        if not isinstance(day, str) or (before is not None and day >= before):
+            continue
+        if count is not None and count > 0:
             events.append(
                 {
                     "type": "steps",
@@ -172,12 +191,19 @@ def steps_events(daily_steps: list[dict[str, Any]] | None) -> list[dict[str, Any
     return events
 
 
-def workout_events(activities: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def workout_events(
+    activities: list[dict[str, Any]] | None, *, since: str | None = None
+) -> list[dict[str, Any]]:
     """Map ``get_activities_by_date`` rows -> workout events with real start ts.
 
     ``activityType.typeKey`` arrives snake_cased (``strength_training``,
     ``indoor_cycling``); underscores become spaces before the shared
     ``normalize_kind`` fold so the same alias table serves CSV and API.
+
+    ``since`` (ISO date, inclusive) drops earlier activities. Workout dedup is
+    exact-ts, so a *manually* logged session is never matched to its device
+    twin — pin ``since`` to the date the device took over workout logging to
+    keep the re-scanning daily job from re-offering pre-handover duplicates.
     """
     events: list[dict[str, Any]] = []
     for row in activities or []:
@@ -185,6 +211,8 @@ def workout_events(activities: list[dict[str, Any]] | None) -> list[dict[str, An
         seconds = _num(row.get("duration"))
         type_key = (row.get("activityType") or {}).get("typeKey")
         if not (isinstance(start, str) and seconds is not None and type_key):
+            continue
+        if since is not None and start.strip()[:10] < since:
             continue
         kind, _known = normalize_kind(str(type_key).replace("_", " "))
         events.append(
@@ -252,12 +280,16 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             )
         )
     built.extend(
-        steps_events(_fetch(lambda: client.get_daily_steps(start, end), "steps"))
+        steps_events(
+            _fetch(lambda: client.get_daily_steps(start, end), "steps"),
+            before=today.isoformat(),
+        )
     )
     if not args.no_activities:
         built.extend(
             workout_events(
-                _fetch(lambda: client.get_activities_by_date(start, end), "activities")
+                _fetch(lambda: client.get_activities_by_date(start, end), "activities"),
+                since=args.activities_since,
             )
         )
 

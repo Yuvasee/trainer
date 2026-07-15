@@ -206,6 +206,14 @@ def workout_events(activities: list[dict[str, Any]] | None) -> list[dict[str, An
 
 def _cmd_login(args: argparse.Namespace) -> int:
     Garmin = _import_garminconnect()
+    if not sys.stdin.isatty():
+        print(
+            "error: `login` is interactive (email/password/MFA prompts) and "
+            "needs a real terminal.\nOpen Terminal.app and run the same "
+            "command there — it's one-time; afterwards `sync` is headless.",
+            file=sys.stderr,
+        )
+        return 2
     email = input("Garmin email: ").strip()
     password = getpass.getpass("Garmin password: ")
     client = Garmin(

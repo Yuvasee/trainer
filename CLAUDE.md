@@ -141,3 +141,13 @@ Not medical advice. On any risk signal (unsafe target rate, under-eating,
 red-flag symptom, injury), stop and follow `knowledge/safety.md` before giving
 programming advice. Recovery signals override training load. See SKILL.md
 "Safety posture" for the full contract.
+
+## Learnings
+
+- When a parser is written against a data format you haven't seen, treat it as non-working until verified against a real sample — synthetic fixtures only validate your assumptions, not reality.
+- When importing metrics into a day-deduped append-only store, never import the current day's value for metrics that accumulate all day (e.g. step counts) — the partial value permanently blocks the complete one.
+- When the same real-world event can be logged both manually and by a device, timestamps will differ and exact-match dedup cannot pair them — pin an explicit source-handover date instead of trying to detect duplicates.
+- When exporting from report/analytics UIs, the export reflects the current zoom level — long ranges yield aggregates, not raw rows; check row granularity before parsing.
+- When a command needs interactive stdin (login prompts, getpass, MFA), run it in a real terminal — non-interactive passthroughs (Claude Code `!`, CI, launchd) raise EOFError; guard such tools with an isatty check and a friendly message.
+- When `python`/`pytest` shims fail on this machine (broken pyenv), use the project `.venv` or `uv run --with <pkg>` instead.
+- When filtered/proxied CLI output looks contradictory or truncated (e.g. rtk), re-run the raw command (`rtk proxy <cmd>`) before acting on it.

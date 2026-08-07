@@ -12,11 +12,23 @@ stays stdlib-only; run it with the dependency provided ad hoc:
 cached under ``<data home>/.garmin-tokens`` and auto-refresh on every sync, so
 ``sync`` runs headless (cron/launchd) until Garmin revokes the refresh token.
 
-``sync`` pulls the last N days of sleep (hours/score/bedtime/wake), steps, HRV,
-resting HR, Body Battery, Training Readiness, and activities, maps them onto
-the same event shapes as the CSV importer, and appends through
+``sync`` pulls the last N days of sleep (hours/score/bedtime/wake + stage
+minutes), steps, HRV, resting HR, Body Battery, Training Readiness, all-day
+stress, and activities (with moving time / distance / avg HR / calories), maps
+them onto the same event shapes as the CSV importer, and appends through
 :func:`tools.log.import_events` — the shared idempotent dedup gate — so daily
-re-runs and overlap with manual logging are safe by construction.
+re-runs and overlap with manual logging are safe by construction. The all-day
+stress average is emitted as its OWN recovery event (not merged into the
+HRV/RHR one): the import gate's per-field recovery dedup then lets it land on
+historical days that already carry an HRV row, without touching dedup logic.
+
+``backfill --since YYYY-MM-DD`` retro-fits history after a schema extension:
+days with no event at all are imported as usual, while existing
+garmin-sourced events that predate a new field (e.g. workouts without
+``moving_min``, sleep without stage minutes) get a *correction* appended — a
+full merged copy of the event carrying the new fields, same ``ts``. The log
+stays append-only; readers that aggregate (``tools.report``) treat the last
+event with an identical ``(type, ts)`` as superseding earlier ones.
 
 Resilience model: this feeds an unattended daily job, so unlike the
 all-or-nothing CSV importer a single bad value or failed endpoint must not kill
@@ -43,16 +55,28 @@ if __package__ in (None, ""):
     # Direct-file execution: make `import tools.*` resolve against the skill dir.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from collections.abc import Mapping, Sequence  # noqa: E402
 from typing import Any  # noqa: E402
 
 from tools.garmin import _score_to_quality  # noqa: E402
-from tools.log import import_events, resolve_log_path  # noqa: E402
+from tools.log import (  # noqa: E402
+    append_event,
+    import_events,
+    read_events,
+    resolve_log_path,
+)
 from tools.paths import data_home  # noqa: E402
 from tools.schema import SchemaError, normalize_kind, validate_event  # noqa: E402
 
 TOKENSTORE_DIRNAME = ".garmin-tokens"
 
 SOURCE = "garmin"
+
+# Fields added to the schema after the first sync deployments; ``backfill``
+# appends a correction for an existing garmin event when the fresh API copy
+# carries one of these and the logged copy doesn't.
+WORKOUT_ENRICH_FIELDS = ("moving_min", "distance_km", "avg_hr", "kcal")
+SLEEP_ENRICH_FIELDS = ("deep_min", "rem_min", "light_min", "awake_min")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -92,6 +116,30 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("--log", default=None, help="log file override")
     p_sync.set_defaults(func=_cmd_sync)
 
+    p_backfill = sub.add_parser(
+        "backfill",
+        help="retro-fit history: import missing days, append enrichment "
+        "corrections for existing garmin events lacking newer fields",
+    )
+    p_backfill.add_argument(
+        "--since", required=True, metavar="YYYY-MM-DD", help="range start (inclusive)"
+    )
+    p_backfill.add_argument(
+        "--activities-since",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="activity range start (default: --since). Set to the device "
+        "handover date — earlier device activities would duplicate their "
+        "manually logged twins (different ts, no dedup match)",
+    )
+    p_backfill.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print planned imports/corrections as JSON lines; append nothing",
+    )
+    p_backfill.add_argument("--log", default=None, help="log file override")
+    p_backfill.set_defaults(func=_cmd_backfill)
+
     p_status = sub.add_parser("status", help="check cached-token login")
     p_status.set_defaults(func=_cmd_status)
 
@@ -112,6 +160,7 @@ def day_events(
     rhr: dict[str, Any] | None,
     body_battery: list[dict[str, Any]] | None,
     readiness: list[dict[str, Any]] | None,
+    stress: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build the sleep + recovery events for one day from raw API payloads.
 
@@ -122,25 +171,8 @@ def day_events(
     ts = f"{day_iso}T12:00:00"
     events: list[dict[str, Any]] = []
 
-    dto = (sleep or {}).get("dailySleepDTO") or {}
-    seconds = _num(dto.get("sleepTimeSeconds"))
-    if seconds is not None and seconds > 0:
-        sleep_ev: dict[str, Any] = {
-            "type": "sleep",
-            "ts": ts,
-            "hours": round(seconds / 3600.0, 2),
-            "source": SOURCE,
-        }
-        score = _int(((dto.get("sleepScores") or {}).get("overall") or {}).get("value"))
-        if score is not None:
-            sleep_ev["score"] = score
-            sleep_ev["quality"] = _score_to_quality(score)
-        bedtime = _local_hhmm(dto.get("sleepStartTimestampLocal"))
-        if bedtime is not None:
-            sleep_ev["bedtime"] = bedtime
-        wake = _local_hhmm(dto.get("sleepEndTimestampLocal"))
-        if wake is not None:
-            sleep_ev["wake_time"] = wake
+    sleep_ev = sleep_event(day_iso, sleep)
+    if sleep_ev is not None:
         events.append(sleep_ev)
 
     recovery_ev: dict[str, Any] = {"type": "recovery", "ts": ts, "source": SOURCE}
@@ -159,7 +191,65 @@ def day_events(
     if len(recovery_ev) > 3:  # more than type+ts+source
         events.append(recovery_ev)
 
+    stress_ev = stress_event(day_iso, stress)
+    if stress_ev is not None:
+        events.append(stress_ev)
+
     return events
+
+
+def sleep_event(day_iso: str, sleep: dict[str, Any] | None) -> dict[str, Any] | None:
+    """One day's ``get_sleep_data`` payload -> a sleep event (or ``None``)."""
+    dto = (sleep or {}).get("dailySleepDTO") or {}
+    seconds = _num(dto.get("sleepTimeSeconds"))
+    if seconds is None or seconds <= 0:
+        return None
+    sleep_ev: dict[str, Any] = {
+        "type": "sleep",
+        "ts": f"{day_iso}T12:00:00",
+        "hours": round(seconds / 3600.0, 2),
+        "source": SOURCE,
+    }
+    score = _int(((dto.get("sleepScores") or {}).get("overall") or {}).get("value"))
+    if score is not None:
+        sleep_ev["score"] = score
+        sleep_ev["quality"] = _score_to_quality(score)
+    bedtime = _local_hhmm(dto.get("sleepStartTimestampLocal"))
+    if bedtime is not None:
+        sleep_ev["bedtime"] = bedtime
+    wake = _local_hhmm(dto.get("sleepEndTimestampLocal"))
+    if wake is not None:
+        sleep_ev["wake_time"] = wake
+    for field, key in (
+        ("deep_min", "deepSleepSeconds"),
+        ("rem_min", "remSleepSeconds"),
+        ("light_min", "lightSleepSeconds"),
+        ("awake_min", "awakeSleepSeconds"),
+    ):
+        stage_s = _num(dto.get(key))
+        if stage_s is not None and stage_s >= 0:
+            sleep_ev[field] = int(round(stage_s / 60.0))
+    return sleep_ev
+
+
+def stress_event(day_iso: str, stress: dict[str, Any] | None) -> dict[str, Any] | None:
+    """``get_stress_data`` payload -> a stress-only recovery event (or ``None``).
+
+    Deliberately its own event rather than a field on the HRV/RHR one: the
+    import gate's per-field recovery dedup blocks an event only when it shares
+    a metric with an already-logged same-day row, so a standalone
+    ``stress_avg`` still lands on days whose HRV recovery row predates the
+    field. Garmin encodes "no data" as a negative level — mapped to ``None``.
+    """
+    avg = _int((stress or {}).get("avgStressLevel"))
+    if avg is None or avg < 0:
+        return None
+    return {
+        "type": "recovery",
+        "ts": f"{day_iso}T12:00:00",
+        "stress_avg": avg,
+        "source": SOURCE,
+    }
 
 
 def steps_events(
@@ -215,16 +305,79 @@ def workout_events(
         if since is not None and start.strip()[:10] < since:
             continue
         kind, _known = normalize_kind(str(type_key).replace("_", " "))
-        events.append(
-            {
-                "type": "workout",
-                "ts": start.strip().replace(" ", "T"),
-                "kind": kind,
-                "duration_min": round(seconds / 60.0, 2),
-                "source": SOURCE,
-            }
-        )
+        event: dict[str, Any] = {
+            "type": "workout",
+            "ts": start.strip().replace(" ", "T"),
+            "kind": kind,
+            "duration_min": round(seconds / 60.0, 2),
+            "source": SOURCE,
+        }
+        # duration_min stays the timer duration for back-compat; moving_min is
+        # the honest load number when tracking wasn't stopped after the session.
+        moving_s = _num(row.get("movingDuration"))
+        if moving_s is not None and moving_s > 0:
+            event["moving_min"] = round(moving_s / 60.0, 2)
+        distance_m = _num(row.get("distance"))
+        if distance_m is not None and distance_m > 0:
+            event["distance_km"] = round(distance_m / 1000.0, 2)
+        avg_hr = _int(row.get("averageHR"))
+        if avg_hr is not None and 25 <= avg_hr <= 250:  # else drop field, not event
+            event["avg_hr"] = avg_hr
+        kcal = _int(row.get("calories"))
+        if kcal is not None and kcal > 0:
+            event["kcal"] = kcal
+        events.append(event)
     return events
+
+
+def backfill_plan(
+    existing: Sequence[Mapping[str, Any]], fresh: Sequence[Mapping[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split freshly built events into ``(imports, corrections)`` — pure.
+
+    - **imports**: nothing logged yet for the event's dedup identity (exact
+      ``ts`` for workouts, day for sleep) — routed through the normal
+      :func:`import_events` gate. Recovery events always go here: the
+      per-field dedup already handles them.
+    - **corrections**: a garmin-sourced event exists at the same ``ts`` but
+      lacks one of the newer enrichment fields the fresh copy carries. The
+      correction is the existing event merged with the fresh one (nothing is
+      lost), appended as a new line; aggregation treats the last same-(type,
+      ts) event as superseding. Manually logged events are never touched.
+
+    Idempotent by construction: once a correction landed, the latest logged
+    copy carries the fields and the same plan yields nothing.
+    """
+    workout_by_ts: dict[str, Mapping[str, Any]] = {}
+    sleep_by_day: dict[str, Mapping[str, Any]] = {}
+    for ev in existing:  # sorted oldest-first; later (corrected) copies win
+        if ev["type"] == "workout":
+            workout_by_ts[ev["ts"]] = ev
+        elif ev["type"] == "sleep":
+            sleep_by_day[ev["ts"][:10]] = ev
+
+    imports: list[dict[str, Any]] = []
+    corrections: list[dict[str, Any]] = []
+    for ev in fresh:
+        if ev["type"] == "workout":
+            logged = workout_by_ts.get(ev["ts"])
+            enrich_fields = WORKOUT_ENRICH_FIELDS
+        elif ev["type"] == "sleep":
+            logged = sleep_by_day.get(ev["ts"][:10])
+            enrich_fields = SLEEP_ENRICH_FIELDS
+        else:
+            imports.append(ev)
+            continue
+        if logged is None:
+            imports.append(ev)
+        elif (
+            logged.get("source") == SOURCE
+            and logged["ts"] == ev["ts"]
+            and any(f in ev and f not in logged for f in enrich_fields)
+        ):
+            corrections.append({**logged, **ev})
+        # else: manual entry or already enriched — leave it alone
+    return imports, corrections
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +430,14 @@ def _cmd_sync(args: argparse.Namespace) -> int:
                 readiness=_fetch(
                     lambda d=day_iso: client.get_training_readiness(d), "readiness"
                 ),
+                # Today's all-day stress is still accumulating; importing the
+                # partial average would block the complete one forever (same
+                # rule as steps).
+                stress=(
+                    _fetch(lambda d=day_iso: client.get_stress_data(d), "stress")
+                    if day_iso != today.isoformat()
+                    else None
+                ),
             )
         )
     built.extend(
@@ -309,6 +470,85 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     log = Path(args.log) if args.log else None
     imported, skipped = import_events(valid, path=log)
     print(f"synced {start}..{end}: imported {imported}, skipped {skipped}")
+    print(f"log: {resolve_log_path(log)}")
+    return 0
+
+
+def _cmd_backfill(args: argparse.Namespace) -> int:
+    client = _restore_client(args)
+    if client is None:
+        return 2
+    try:
+        since = date.fromisoformat(args.since)
+    except ValueError:
+        print(f"error: --since must be YYYY-MM-DD, got {args.since!r}", file=sys.stderr)
+        return 2
+    today = date.today()
+    if since > today:
+        print("error: --since is in the future", file=sys.stderr)
+        return 2
+    activities_since = args.activities_since or args.since
+
+    days = [
+        (since + timedelta(days=i)).isoformat()
+        for i in range((today - since).days + 1)
+    ]
+    fresh: list[dict[str, Any]] = []
+    for day_iso in days:
+        sleep_ev = sleep_event(
+            day_iso, _fetch(lambda d=day_iso: client.get_sleep_data(d), "sleep")
+        )
+        if sleep_ev is not None:
+            fresh.append(sleep_ev)
+        if day_iso != today.isoformat():  # today's stress still accumulating
+            stress_ev = stress_event(
+                day_iso, _fetch(lambda d=day_iso: client.get_stress_data(d), "stress")
+            )
+            if stress_ev is not None:
+                fresh.append(stress_ev)
+    fresh.extend(
+        workout_events(
+            _fetch(
+                lambda: client.get_activities_by_date(
+                    activities_since, today.isoformat()
+                ),
+                "activities",
+            ),
+            since=activities_since,
+        )
+    )
+
+    valid = []
+    for ev in fresh:
+        try:
+            valid.append(validate_event(ev))
+        except SchemaError as exc:
+            print(f"warning: dropping invalid event {ev!r}: {exc}", file=sys.stderr)
+
+    log = Path(args.log) if args.log else None
+    imports, corrections = backfill_plan(read_events(path=log), valid)
+
+    if args.dry_run:
+        for ev in imports:
+            print(json.dumps({"plan": "import", **ev}, ensure_ascii=False))
+        for ev in corrections:
+            print(json.dumps({"plan": "correct", **ev}, ensure_ascii=False))
+        print(
+            f"dry run: {len(imports)} imports, {len(corrections)} corrections, "
+            f"nothing appended",
+            file=sys.stderr,
+        )
+        return 0
+
+    imported, skipped = import_events(
+        [validate_event(ev) for ev in imports], path=log
+    )
+    for ev in corrections:
+        append_event(validate_event(ev), path=log)
+    print(
+        f"backfilled {args.since}..{today.isoformat()}: imported {imported}, "
+        f"skipped {skipped}, corrected {len(corrections)}"
+    )
     print(f"log: {resolve_log_path(log)}")
     return 0
 

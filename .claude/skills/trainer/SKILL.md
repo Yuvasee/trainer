@@ -84,15 +84,21 @@ python3 tools/cli.py log [--log FILE] list [--type <type>] [--since DATE] [--unt
 Event types & fields (✱ = required; others optional, type-checked + range/enum
 checked if present):
 - `weight` — `kg`✱
-- `workout` — `kind`✱`, duration_min`✱`, notes` — `kind` is normalized to a
-  canonical vocabulary (`bike`→`cycling`, `core`/`calisthenics`→`strength`,
-  `jog`→`run`); unknown kinds are accepted with a warning
+- `workout` — `kind`✱`, duration_min`✱`, moving_min, distance_km, avg_hr, kcal,
+  notes` — `kind` is normalized to a canonical vocabulary (`bike`→`cycling`,
+  `core`/`calisthenics`→`strength`, `jog`→`run`); unknown kinds are accepted
+  with a warning. `duration_min` is elapsed/timer time and can be inflated when
+  tracking wasn't stopped — **when `moving_min` is present, read load from it**
 - `meal` — `kcal`✱`, protein_g`✱`, notes, estimated` (bool — set when the numbers
   are eyeballed rather than measured)
-- `sleep` — `hours`✱`, quality` (1–5)`, source`
+- `sleep` — `hours`✱`, quality` (1–5)`, score` (0–100)`, bedtime`/`wake_time`
+  (`"HH:MM"`)`, deep_min, rem_min, light_min, awake_min` (device sleep-stage
+  minutes)`, source`
 - `steps` — `count`✱`, source`
-- `recovery` — `soreness` (1–5)`, stress` (1–5)`, readiness` (0–100, e.g. a
-  Garmin/Whoop score)`, notes, source` — all optional, but log **at least one**
+- `recovery` — `soreness` (1–5)`, stress` (1–5, subjective)`, readiness` (0–100,
+  e.g. a Garmin/Whoop score)`, hrv` (ms)`, rhr` (bpm)`, body_battery` (0–100)`,
+  stress_avg` (0–100, Garmin all-day average stress)`, notes, source` — all
+  optional, but log **at least one**
 - `adherence` — `status`✱ (`on-plan` | `over` | `under`)`, notes` — a lightweight
   "did I stay on plan?" log when a full meal breakdown isn't worth it
 - `note` — `text`✱
@@ -114,14 +120,19 @@ zoom) are rejected with a re-export hint; ask for a daily-zoom (7-day view)
 export.
 
 **Garmin API sync (optional, automated).** `uv run --with garminconnect python3
-tools/garmin_sync.py sync [--days N]` pulls sleep/steps/HRV/RHR/Body Battery/
-Training Readiness/activities straight from Garmin Connect (unofficial API;
+tools/garmin_sync.py sync [--days N]` pulls sleep (incl. stage minutes)/steps/
+HRV/RHR/Body Battery/Training Readiness/all-day stress/activities (incl. moving
+time, distance, avg HR, calories) straight from Garmin Connect (unofficial API;
 one-time interactive `login` first, tokens cached under `<data home>/
 .garmin-tokens`). Same dedup gate as the CSV import — re-runs are no-ops. If a
 daily job is scheduled (launchd/cron), the log grows on its own: check
 `log list --since ...` before assuming data is missing, and treat sync failures
 (see `<data home>/garmin/sync.log`) as "fall back to CSV import", not as a
-reason to hand-transcribe.
+reason to hand-transcribe. After a schema extension, `garmin_sync.py backfill
+--since YYYY-MM-DD [--activities-since YYYY-MM-DD]` retro-fits history:
+missing days import normally; existing garmin events lacking the new fields get
+a same-`ts` **correction** appended (the log stays append-only; report
+aggregation reads the last same-`(type, ts)` workout/sleep event as the truth).
 
 ### `cli.py metrics` — all the numbers (Mifflin-St Jeor, EMA, rate, projection)
 Reads `~/.trainer/log.jsonl` + `profile.md` + `goals.md`. Subcommands:

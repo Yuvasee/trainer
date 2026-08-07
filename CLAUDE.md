@@ -89,15 +89,18 @@ back programmatically. Full call signatures in SKILL.md.
 - `cli.py log` — append/query/import the event log. Required fields in **bold**,
   others optional (type-checked, plus range/enum-checked, when present):
   `weight {**kg**}`,
-  `workout {**kind**, **duration_min**, notes}` (`kind` normalized to a canonical
-  vocabulary — `bike`→`cycling`, `core`/`calisthenics`→`strength`, `jog`→`run`;
-  unknown kinds warn but log),
+  `workout {**kind**, **duration_min**, moving_min, distance_km, avg_hr, kcal,
+  notes}` (`kind` normalized to a canonical vocabulary — `bike`→`cycling`,
+  `core`/`calisthenics`→`strength`, `jog`→`run`; unknown kinds warn but log;
+  `duration_min` is elapsed/timer time — read load from `moving_min` when set),
   `meal {**kcal**, **protein_g**, notes, estimated}` (`estimated` bool = eyeballed
   numbers), `sleep {**hours**, quality (1–5), score (0–100), bedtime ("HH:MM"),
-  wake_time ("HH:MM"), source}`,
+  wake_time ("HH:MM"), deep_min/rem_min/light_min/awake_min (stage minutes),
+  source}`,
   `steps {**count**, source}`,
   `recovery {soreness (1–5), stress (1–5), readiness (0–100), hrv (ms),
-  rhr (bpm), body_battery (0–100), notes, source}` (all optional but log ≥ 1),
+  rhr (bpm), body_battery (0–100), stress_avg (0–100 all-day Garmin stress),
+  notes, source}` (all optional but log ≥ 1),
   `adherence {**status** = on-plan|over|under, notes}` (lightweight on-plan log),
   `note {**text**}`. Schema in `tools/schema.py`. Path override is the
   parent arg `--log` (alias `--path`), **before** the subcommand, e.g.
@@ -110,9 +113,13 @@ back programmatically. Full call signatures in SKILL.md.
   CSV is auto-archived to `<data home>/garmin/`. Weekly-aggregate report exports
   are rejected with a daily-zoom re-export hint. `tools/garmin_sync.py` (optional,
   needs `garminconnect` via `uv run --with garminconnect`) syncs the same data +
-  HRV/RHR/Body Battery/Training Readiness straight from the unofficial Connect
-  API through the same dedup gate; one-time `login`, then headless daily `sync`
-  (launchd).
+  HRV/RHR/Body Battery/Training Readiness/all-day stress + activity moving
+  time/distance/avg HR/calories straight from the unofficial Connect API
+  through the same dedup gate; one-time `login`, then headless daily `sync`
+  (launchd, with retry-backoff around flaky wake-up DNS). `backfill --since`
+  retro-fits history after schema extensions by appending same-`ts` correction
+  events for garmin-sourced workout/sleep rows (report aggregation reads the
+  last same-`(type, ts)` copy as the truth — the log stays append-only).
 - `cli.py metrics` — `targets` / `trend` / `rate` / `projection` /
   `tdee-observed` / `report` (Mifflin-St Jeor BMR/TDEE, goal calories+macros, EMA
   trend, rate-safety verdict, time-to-goal, and an **adaptive** TDEE from real

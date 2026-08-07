@@ -8,6 +8,7 @@ tools.log append path and read back; determinism comes from the ``today=`` /
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -19,7 +20,10 @@ from tools.metrics import Goals, MacroTargets, Profile, TrendPoint, WeightTrend
 from tools.report import (
     _SPARSE_NUTRITION_MSG,
     DailyNudge,
+    HrvWeekChange,
     build_nudge,
+    hrv_week_change,
+    late_bedtime_streak,
     load_and_build_nudge,
     main,
     render_nudge,
@@ -551,13 +555,13 @@ def test_render_rollups_rounds_averages_no_long_float_tails(
     assert "7.2" in text  # (7.1+7.2+7.35)/3 = 7.2166... rounded to 1 decimal
     assert "7.21666" not in text
     for line in text.splitlines():
-        for cell in line.strip("|").split("|"):
-            cell = cell.strip()
-            if "." in cell:
-                frac = cell.split(".", 1)[1].rstrip("!*")
-                assert frac.isdigit() and len(frac) <= 1, (
-                    f"unrounded float tail in rollup cell: {cell!r}"
-                )
+        if not line.startswith("|"):
+            continue  # cells may hold compound values ("7.2/78"), so check
+        for num in re.findall(r"\d+\.\d+", line):  # every numeric token
+            frac = num.split(".", 1)[1]
+            assert len(frac) <= 1, (
+                f"unrounded float tail in rollup row: {num!r} in {line!r}"
+            )
 
 
 def _week_start_for(day: date) -> date:
@@ -851,3 +855,271 @@ def test_load_and_build_nudge_low_readiness_end_to_end(tmp_path: Path) -> None:
     )
     assert nudge.flags[0].code == "low_readiness"
     assert "back off" in nudge.headline.lower()
+
+
+# ---------------------------------------------------------------------------
+# Corrections supersede (same-(type, ts) last-wins for workout/sleep)
+# ---------------------------------------------------------------------------
+
+
+def test_summarize_week_correction_supersedes_workout() -> None:
+    ts_day = WEEK_START
+    original = new_event(
+        "workout",
+        ts=f"{ts_day.isoformat()}T09:23:27",
+        kind="cycling",
+        duration_min=39.84,
+        source="garmin",
+    )
+    corrected = new_event(
+        "workout",
+        ts=f"{ts_day.isoformat()}T09:23:27",
+        kind="cycling",
+        duration_min=39.84,
+        moving_min=20.5,
+        source="garmin",
+    )
+    week = summarize_week([original, corrected], week_start=WEEK_START, today=TODAY)
+    assert week.workouts.count == 1  # not double-counted
+    assert week.workouts.total_minutes == 39.84
+    assert week.workouts.total_active_minutes == 20.5
+
+
+def test_summarize_week_same_ts_meals_both_count() -> None:
+    # Meals logged in one batch share a ts and are NOT corrections.
+    events = [
+        _ev("meal", WEEK_START, kcal=500.0, protein_g=30.0),
+        _ev("meal", WEEK_START, kcal=700.0, protein_g=40.0),
+    ]
+    week = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert week.meals.meal_count == 2
+    assert week.meals.total_kcal == 1200.0
+
+
+def test_summarize_week_same_day_recovery_field_groups_both_count() -> None:
+    # hrv row + standalone stress_avg row share the noon ts; both must survive.
+    ts = f"{WEEK_START.isoformat()}T12:00:00"
+    events = [
+        new_event("recovery", ts=ts, hrv=52, rhr=47, source="garmin"),
+        new_event("recovery", ts=ts, stress_avg=21, source="garmin"),
+    ]
+    week = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert week.recovery.avg_hrv == 52.0
+    assert week.recovery.avg_stress_avg == 21.0
+    assert week.recovery.logged_days == 1  # one day, two field-groups
+
+
+# ---------------------------------------------------------------------------
+# New weekly aggregates: active minutes, sleep score/bedtime, hrv/rhr/stress
+# ---------------------------------------------------------------------------
+
+
+def test_workout_active_minutes_prefer_moving_time() -> None:
+    events = [
+        new_event(
+            "workout",
+            ts=f"{WEEK_START.isoformat()}T07:00:00",
+            kind="cycling",
+            duration_min=91.08,
+            moving_min=53.77,
+            source="garmin",
+        ),
+        _ev("workout", WEEK_START + timedelta(days=1), kind="strength",
+            duration_min=45.0),
+    ]
+    week = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert week.workouts.total_minutes == pytest.approx(136.08)
+    assert week.workouts.total_active_minutes == pytest.approx(98.77)  # 53.77 + 45
+
+
+def test_sleep_summary_score_and_bedtime_stats() -> None:
+    days = [WEEK_START + timedelta(days=i) for i in range(5)]
+    bedtimes = ["23:20", "23:45", "00:00", "00:40", "23:55"]
+    scores = [70, 80, 75, 60, 90]
+    events = [
+        _ev("sleep", d, hours=7.0, bedtime=b, score=s)
+        for d, b, s in zip(days, bedtimes, scores, strict=True)
+    ]
+    week = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    s = week.sleep
+    assert s.avg_score == 75.0
+    assert s.nights_with_bedtime == 5
+    assert s.nights_bedtime_before_midnight == 3  # 23:20, 23:45, 23:55
+    assert s.nights_bedtime_in_target == 3  # 23:45, 00:00, 23:55
+    assert s.median_bedtime == "23:55"
+    # Circular mean: offsets 680,705,720,760,715 -> 716 -> 23:56.
+    assert s.avg_bedtime == "23:56"
+
+
+def test_recovery_summary_hrv_rhr_stress_averages() -> None:
+    events = [
+        new_event(
+            "recovery",
+            ts=f"{(WEEK_START + timedelta(days=i)).isoformat()}T12:00:00",
+            hrv=50 + i,
+            rhr=48 - i,
+            source="garmin",
+        )
+        for i in range(3)
+    ] + [
+        new_event(
+            "recovery",
+            ts=f"{(WEEK_START + timedelta(days=i)).isoformat()}T12:00:00",
+            stress_avg=20 + 10 * i,
+            source="garmin",
+        )
+        for i in range(3)
+    ]
+    week = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    r = week.recovery
+    assert r.avg_hrv == 51.0
+    assert r.avg_rhr == 47.0
+    assert r.avg_stress_avg == 30.0
+    assert r.logged_days == 3
+
+
+def test_render_rollups_shows_bed_and_hrv_columns(tmp_path: Path) -> None:
+    week_start = _week_start_for(TODAY) - timedelta(weeks=1)
+    events = [
+        _ev("sleep", week_start, hours=7.0, bedtime="23:45", score=80),
+        new_event(
+            "recovery",
+            ts=f"{week_start.isoformat()}T12:00:00",
+            hrv=52,
+            rhr=47,
+            source="garmin",
+        ),
+        new_event(
+            "recovery",
+            ts=f"{week_start.isoformat()}T12:00:00",
+            stress_avg=21,
+            source="garmin",
+        ),
+    ]
+    path = _write_log(tmp_path, events)
+    text = render_rollups(weekly_rollups(path, weeks=2, today=TODAY))
+    assert "23:45 (1/1 of 1)" in text
+    assert "52/47/21" in text
+    assert "7.0/80" in text
+
+
+# ---------------------------------------------------------------------------
+# HRV week-over-week change + late-bedtime streak
+# ---------------------------------------------------------------------------
+
+
+def _hrv_events(day_values: list[tuple[date, int]]) -> list[Event]:
+    return [
+        new_event(
+            "recovery", ts=f"{d.isoformat()}T12:00:00", hrv=v, source="garmin"
+        )
+        for d, v in day_values
+    ]
+
+
+def test_hrv_week_change_detects_drop() -> None:
+    prev = [(TODAY - timedelta(days=13 - i), 60) for i in range(7)]
+    cur = [(TODAY - timedelta(days=6 - i), 51) for i in range(7)]
+    change = hrv_week_change(_hrv_events(prev + cur), today=TODAY)
+    assert change is not None
+    assert change.current_avg_ms == 51.0
+    assert change.previous_avg_ms == 60.0
+    assert round(change.change_pct, 1) == -15.0
+
+
+def test_hrv_week_change_needs_min_days_per_window() -> None:
+    prev = [(TODAY - timedelta(days=13), 60), (TODAY - timedelta(days=12), 60)]
+    cur = [(TODAY - timedelta(days=6 - i), 50) for i in range(7)]
+    assert hrv_week_change(_hrv_events(prev + cur), today=TODAY) is None
+
+
+def test_hrv_drop_flag_fires_via_build_nudge() -> None:
+    nudge = build_nudge(
+        profile=None,
+        goals=None,
+        recent=None,
+        trend=None,
+        today=TODAY,
+        hrv_change=HrvWeekChange(
+            current_avg_ms=51.0, previous_avg_ms=60.0, change_pct=-15.0
+        ),
+    )
+    codes = {f.code for f in nudge.flags}
+    assert "hrv_drop" in codes
+    assert "15%" in next(f for f in nudge.flags if f.code == "hrv_drop").message
+
+
+def test_hrv_small_drop_no_flag() -> None:
+    nudge = build_nudge(
+        profile=None,
+        goals=None,
+        recent=None,
+        trend=None,
+        today=TODAY,
+        hrv_change=HrvWeekChange(
+            current_avg_ms=57.0, previous_avg_ms=60.0, change_pct=-5.0
+        ),
+    )
+    assert "hrv_drop" not in {f.code for f in nudge.flags}
+
+
+def test_late_bedtime_streak_counts_trailing_after_midnight() -> None:
+    days = [TODAY - timedelta(days=i) for i in range(5)]  # newest first
+    bedtimes = ["00:31", "01:05", "00:01", "23:50", "00:45"]  # streak = 3
+    events = [
+        _ev("sleep", d, hours=7.0, bedtime=b)
+        for d, b in zip(days, bedtimes, strict=True)
+    ]
+    assert late_bedtime_streak(events, today=TODAY) == 3
+
+
+def test_late_bedtime_streak_midnight_exactly_is_on_target() -> None:
+    events = [
+        _ev("sleep", TODAY - timedelta(days=1), hours=7.0, bedtime="00:30"),
+        _ev("sleep", TODAY, hours=7.0, bedtime="00:00"),
+    ]
+    assert late_bedtime_streak(events, today=TODAY) == 0
+
+
+def test_late_bedtime_streak_missing_bedtime_does_not_break() -> None:
+    events = [
+        _ev("sleep", TODAY - timedelta(days=2), hours=7.0, bedtime="00:20"),
+        _ev("sleep", TODAY - timedelta(days=1), hours=7.0),  # watch uncharged
+        _ev("sleep", TODAY, hours=7.0, bedtime="00:10"),
+    ]
+    assert late_bedtime_streak(events, today=TODAY) == 2
+
+
+def test_late_bedtime_flag_via_build_nudge() -> None:
+    nudge = build_nudge(
+        profile=None,
+        goals=None,
+        recent=None,
+        trend=None,
+        today=TODAY,
+        late_bedtimes=4,
+    )
+    flag = next(f for f in nudge.flags if f.code == "late_bedtimes")
+    assert flag.severity == 2
+    assert "4 nights" in flag.message
+
+
+def test_load_and_build_nudge_wires_hrv_and_bedtime(tmp_path: Path) -> None:
+    events = _hrv_events(
+        [(TODAY - timedelta(days=13 - i), 60) for i in range(7)]
+        + [(TODAY - timedelta(days=6 - i), 48) for i in range(7)]
+    ) + [
+        _ev("sleep", TODAY - timedelta(days=i), hours=7.5, bedtime="00:30")
+        for i in range(3)
+    ]
+    path = _write_log(tmp_path, events)
+    nudge = load_and_build_nudge(
+        log_path=path,
+        profile_path=tmp_path / "nope.md",
+        goals_path=tmp_path / "nope2.md",
+        today=TODAY,
+    )
+    codes = {f.code for f in nudge.flags}
+    assert "hrv_drop" in codes and "late_bedtimes" in codes
+    assert nudge.hrv_change is not None
+    assert nudge.late_bedtime_streak == 3

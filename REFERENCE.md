@@ -77,11 +77,11 @@ Value-level rules (ranges, enums) are enforced after the type check:
 | `type` | Fields |
 |--------|--------|
 | `weight` | `kg` ✓ float |
-| `workout` | `kind` ✓ string *(normalized — see below)* · `duration_min` ✓ float · `notes` ○ string · `source` ○ string |
+| `workout` | `kind` ✓ string *(normalized — see below)* · `duration_min` ✓ float *(elapsed/timer time — can be inflated when tracking wasn't stopped)* · `moving_min` ○ float *(device moving time — prefer for load)* · `distance_km` ○ float · `avg_hr` ○ int (25–250 bpm) · `kcal` ○ int (0–10000) · `notes` ○ string · `source` ○ string |
 | `meal` | `kcal` ✓ float · `protein_g` ✓ float · `notes` ○ string · `estimated` ○ bool *(kcal/protein eyeballed, not measured)* |
-| `sleep` | `hours` ✓ float · `quality` ○ int (1–5) · `score` ○ int (0–100, raw device sleep score) · `bedtime` ○ string (24h `HH:MM`) · `wake_time` ○ string (24h `HH:MM`) · `source` ○ string *(provenance, e.g. `garmin`)* |
+| `sleep` | `hours` ✓ float · `quality` ○ int (1–5) · `score` ○ int (0–100, raw device sleep score) · `bedtime` ○ string (24h `HH:MM`) · `wake_time` ○ string (24h `HH:MM`) · `deep_min`/`rem_min`/`light_min`/`awake_min` ○ int (0–1440, device sleep-stage minutes) · `source` ○ string *(provenance, e.g. `garmin`)* |
 | `steps` | `count` ✓ int · `source` ○ string |
-| `recovery` | `soreness` ○ int (1–5) · `stress` ○ int (1–5) · `readiness` ○ int (0–100) · `hrv` ○ int (ms, 1–300) · `rhr` ○ int (bpm, 20–150) · `body_battery` ○ int (0–100) · `notes` ○ string · `source` ○ string — **at least one non-source field required** |
+| `recovery` | `soreness` ○ int (1–5) · `stress` ○ int (1–5, subjective) · `readiness` ○ int (0–100) · `hrv` ○ int (ms, 1–300) · `rhr` ○ int (bpm, 20–150) · `body_battery` ○ int (0–100) · `stress_avg` ○ int (0–100, Garmin all-day average stress) · `notes` ○ string · `source` ○ string — **at least one non-source field required** |
 | `adherence` | `status` ✓ string (`on-plan` \| `over` \| `under`) · `notes` ○ string |
 | `note` | `text` ✓ string |
 
@@ -155,13 +155,29 @@ python3 tools/cli.py log import garmin ~/Downloads/Activities.csv
 exports, `tools/garmin_sync.py` pulls the last N days straight from Garmin
 Connect's *unofficial* API (third-party `garminconnect` package — kept out of
 `cli.py` so the core skill stays stdlib-only): sleep (hours/score/bedtime/
-wake), steps, HRV, resting HR, Body Battery, Training Readiness, activities.
-Events flow through the same `import_events` dedup gate as the CSV importer,
-so daily re-runs and manual-log overlap are safe.
+wake + deep/REM/light/awake stage minutes), steps, HRV, resting HR, Body
+Battery, Training Readiness, all-day stress, and activities (with moving time,
+distance, avg HR and calories — `duration_min` stays the timer time for
+back-compat; `moving_min` is the honest load number). The all-day stress
+average is emitted as its own `recovery` event so the per-field dedup lets it
+land on days whose HRV row predates the field. Events flow through the same
+`import_events` dedup gate as the CSV importer, so daily re-runs and
+manual-log overlap are safe.
 ```bash
 uv run --with garminconnect python3 tools/garmin_sync.py login   # one-time, MFA ok
 uv run --with garminconnect python3 tools/garmin_sync.py sync [--days N] [--no-activities] [--dry-run]
+uv run --with garminconnect python3 tools/garmin_sync.py backfill --since YYYY-MM-DD [--activities-since YYYY-MM-DD] [--dry-run]
 ```
+`backfill` retro-fits history after a schema extension: days with no logged
+event import normally, while existing garmin-sourced workout/sleep events that
+predate a new field get a same-`ts` **correction** appended — a merged copy
+carrying the new fields. The log stays append-only; `tools/report.py`
+aggregation treats the last event with an identical `(type, ts)` as
+superseding earlier workout/sleep copies (meals, recovery field-groups and
+other legitimately-repeating timestamps are never collapsed). Idempotent:
+once corrected, a re-run plans nothing. Pin `--activities-since` to the
+device-handover date so pre-handover device activities don't duplicate their
+manually logged twins.
 Tokens cache in `<data home>/.garmin-tokens` (gitignore it in a data-home
 backup repo) and auto-refresh, so `sync` runs headless — schedule it with
 cron/launchd. Unattended-job resilience: per-endpoint fetch failures and

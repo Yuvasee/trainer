@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 import sys
 from collections import defaultdict
 from collections.abc import Sequence
@@ -61,6 +62,16 @@ _SPARSE_MEAL_DAYS = 4  # < 4 covered days/week => nutrition too sparse to correl
 _LOW_READINESS = 40  # latest readiness below this => back-off headline
 _SPARSE_NUTRITION_MSG = "nutrition data too sparse to correlate with weight trend"
 
+# Bedtimes are clock times around midnight, so averaging raw HH:MM breaks
+# (23:50 vs 00:10). All bedtime math runs on minutes-since-noon offsets:
+# 12:00 -> 0, 23:30 -> 690, midnight -> 720, 03:00 -> 900 — monotonic across
+# the midnight boundary for any realistic bedtime.
+_MIDNIGHT_OFFSET_MIN = 720
+_BEDTIME_TARGET_START_OFFSET_MIN = 690  # 23:30, the client's bedtime KPI window
+_HRV_DROP_PCT = 10.0  # 7-day avg HRV down more than this vs prior week => flag
+_HRV_MIN_DAYS = 3  # need at least this many HRV days in each week to compare
+_LATE_BEDTIME_STREAK = 3  # consecutive after-midnight bedtimes => flag
+
 
 class ReportError(Exception):
     """Caller-facing failure (e.g. cannot write today.md)."""
@@ -93,7 +104,8 @@ class MealSummary:
 @dataclass(frozen=True)
 class WorkoutSummary:
     count: int
-    total_minutes: float
+    total_minutes: float  # elapsed/timer minutes (inflated when not stopped)
+    total_active_minutes: float  # moving_min when tracked, else duration_min
     by_kind: tuple[tuple[str, int], ...]
     minutes_by_kind: tuple[tuple[str, float], ...]
 
@@ -103,6 +115,12 @@ class SleepSummary:
     logged_nights: int
     avg_hours: float | None
     avg_quality: float | None
+    avg_score: float | None  # 0-100 device sleep score
+    avg_bedtime: str | None  # "HH:MM" (circular mean around midnight)
+    median_bedtime: str | None  # "HH:MM"
+    nights_bedtime_before_midnight: int
+    nights_bedtime_in_target: int  # bedtime in 23:30-00:00 (the client KPI)
+    nights_with_bedtime: int  # denominator for the two counts above
 
 
 @dataclass(frozen=True)
@@ -116,8 +134,11 @@ class StepsSummary:
 class RecoverySummary:
     logged_days: int
     avg_soreness: float | None
-    avg_stress: float | None
+    avg_stress: float | None  # subjective 1-5
     avg_readiness: float | None
+    avg_hrv: float | None  # overnight HRV, ms
+    avg_rhr: float | None  # resting HR, bpm
+    avg_stress_avg: float | None  # Garmin all-day stress, 0-100
     latest_readiness: int | None  # most-recent-by-ts readiness in the week
 
 
@@ -170,6 +191,15 @@ class NudgeFlag:
 
 
 @dataclass(frozen=True)
+class HrvWeekChange:
+    """7-day average overnight HRV vs the 7 days before that."""
+
+    current_avg_ms: float
+    previous_avg_ms: float
+    change_pct: float  # negative = HRV dropped
+
+
+@dataclass(frozen=True)
 class DailyNudge:
     as_of: date
     headline: str
@@ -182,6 +212,8 @@ class DailyNudge:
     flags: tuple[NudgeFlag, ...]
     missing: tuple[str, ...]
     degraded: bool
+    hrv_change: HrvWeekChange | None = None
+    late_bedtime_streak: int = 0  # trailing logged nights with bedtime past 00:00
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +238,9 @@ def summarize_week(
     """
     today = today or date.today()
     week_end = week_start + timedelta(days=6)
-    in_week = [ev for ev in events if week_start <= _event_day(ev) <= week_end]
+    in_week = _supersede_corrections(
+        [ev for ev in events if week_start <= _event_day(ev) <= week_end]
+    )
 
     by_type: dict[str, list[Event]] = defaultdict(list)
     for ev in in_week:
@@ -290,6 +324,69 @@ def weekly_rollups(
     )
 
 
+def hrv_week_change(
+    events: Sequence[Event], *, today: date | None = None
+) -> HrvWeekChange | None:
+    """Compare avg overnight HRV over the last 7 days vs the 7 before (pure).
+
+    Averages the ``hrv`` field of recovery events in ``[today-6, today]``
+    against ``[today-13, today-7]``. Returns ``None`` unless both windows have
+    at least ``_HRV_MIN_DAYS`` values — a two-point "trend" is noise.
+    """
+    today = today or date.today()
+    current_lo = today - timedelta(days=6)
+    previous_lo = today - timedelta(days=13)
+    current: list[float] = []
+    previous: list[float] = []
+    for ev in _supersede_corrections(events):
+        if ev["type"] != "recovery" or (hrv := ev.get("hrv")) is None:
+            continue
+        day = _event_day(ev)
+        if current_lo <= day <= today:
+            current.append(float(hrv))
+        elif previous_lo <= day < current_lo:
+            previous.append(float(hrv))
+    if len(current) < _HRV_MIN_DAYS or len(previous) < _HRV_MIN_DAYS:
+        return None
+    current_avg = sum(current) / len(current)
+    previous_avg = sum(previous) / len(previous)
+    return HrvWeekChange(
+        current_avg_ms=current_avg,
+        previous_avg_ms=previous_avg,
+        change_pct=(current_avg - previous_avg) / previous_avg * 100.0,
+    )
+
+
+def late_bedtime_streak(
+    events: Sequence[Event], *, today: date | None = None, lookback_days: int = 14
+) -> int:
+    """Trailing run of logged nights with bedtime strictly after midnight (pure).
+
+    Walks logged sleep nights (latest per day) backwards from the most recent
+    within ``lookback_days``; the streak ends at the first night with a bedtime
+    of 00:00 or earlier. Nights without a bedtime don't extend the streak but
+    also don't break it — a watch left uncharged shouldn't reset the signal.
+    """
+    today = today or date.today()
+    by_day: dict[date, str | None] = {}
+    for ev in _supersede_corrections(events):  # ts-ascending: latest per day wins
+        if ev["type"] != "sleep":
+            continue
+        day = _event_day(ev)
+        if today - timedelta(days=lookback_days) <= day <= today:
+            by_day[day] = ev.get("bedtime")
+    streak = 0
+    for day in sorted(by_day, reverse=True):
+        bedtime = by_day[day]
+        if bedtime is None:
+            continue
+        if _bedtime_offset_min(bedtime) > _MIDNIGHT_OFFSET_MIN:
+            streak += 1
+        else:
+            break
+    return streak
+
+
 def history_summary(
     path: Path | None = None,
     *,
@@ -313,6 +410,8 @@ def build_nudge(
     trend: WeightTrend | None,
     today: date | None = None,
     missing: Sequence[str] = (),
+    hrv_change: HrvWeekChange | None = None,
+    late_bedtimes: int = 0,
 ) -> DailyNudge:
     """Compose a :class:`DailyNudge` from already-loaded inputs.
 
@@ -360,7 +459,12 @@ def build_nudge(
         missing_set.append("log:weight")
 
     flags = _derive_flags(
-        macros=macros, rate=rate, projection=projection, recent=recent
+        macros=macros,
+        rate=rate,
+        projection=projection,
+        recent=recent,
+        hrv_change=hrv_change,
+        late_bedtimes=late_bedtimes,
     )
     headline = _headline(
         flags=flags,
@@ -380,6 +484,8 @@ def build_nudge(
         flags=flags,
         missing=tuple(missing_set),
         degraded=bool(missing_set),
+        hrv_change=hrv_change,
+        late_bedtime_streak=late_bedtimes,
     )
 
 
@@ -425,6 +531,8 @@ def load_and_build_nudge(
         trend=trend,
         today=today,
         missing=missing,
+        hrv_change=hrv_week_change(events, today=today),
+        late_bedtimes=late_bedtime_streak(events, today=today),
     )
 
 
@@ -492,14 +600,21 @@ def render_rollups(summary: HistorySummary) -> str:
     """Render a :class:`HistorySummary` as a compact markdown table."""
     header = (
         "# Weekly history\n\n"
-        "| Week start | Wt(EMA Δ) | kcal/d | prot/d | workouts(min) | "
-        "sleep | steps | sore/stress | nutr |\n"
-        "|---|---|---|---|---|---|---|---|---|"
+        "| Week start | Wt(EMA Δ) | kcal/d | prot/d | workouts(act min) | "
+        "sleep | bed | hrv/rhr/strs | steps | sore/stress | nutr |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|"
     )
     rows = [_rollup_row(w) for w in summary.weeks]
-    body = "\n".join([header, *rows])
+    legend = (
+        "\n\n> workouts(act min) = sessions (active minutes: moving time when "
+        "tracked, else logged duration) · sleep = avg h/score · bed = median "
+        "bedtime (nights before 00:00 / nights in the 23:30-00:00 target, of "
+        "nights with bedtime data) · hrv/rhr/strs = weekly avg overnight HRV "
+        "(ms) / resting HR (bpm) / all-day stress (0-100)."
+    )
+    body = "\n".join([header, *rows]) + legend
     if any(w.nutrition_sparse for w in summary.weeks):
-        body += f"\n\n> `!` = {_SPARSE_NUTRITION_MSG}."
+        body += f"\n> `!` = {_SPARSE_NUTRITION_MSG}."
     return body + "\n"
 
 
@@ -613,17 +728,23 @@ def _workout_summary(events: Sequence[Event]) -> WorkoutSummary:
     counts: dict[str, int] = defaultdict(int)
     minutes: dict[str, float] = defaultdict(float)
     total_min = 0.0
+    total_active_min = 0.0
     for ev in events:
         kind = str(ev["kind"])  # type: ignore[typeddict-item]
         dur = float(ev["duration_min"])  # type: ignore[typeddict-item]
+        moving = ev.get("moving_min")
         counts[kind] += 1
         minutes[kind] += dur
         total_min += dur
+        # Active minutes prefer device moving time: elapsed duration lies when
+        # tracking wasn't stopped after the session.
+        total_active_min += float(moving) if moving is not None else dur
     by_kind = tuple(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
     minutes_by_kind = tuple(sorted(minutes.items(), key=lambda kv: (-kv[1], kv[0])))
     return WorkoutSummary(
         count=len(events),
         total_minutes=total_min,
+        total_active_minutes=total_active_min,
         by_kind=by_kind,
         minutes_by_kind=minutes_by_kind,
     )
@@ -636,10 +757,26 @@ def _sleep_summary(events: Sequence[Event]) -> SleepSummary:
     # quality-less week degrades to "no data" rather than crashing on KeyError.
     hours = [float(ev["hours"]) for ev in events]  # type: ignore[typeddict-item]
     quality = [float(q) for ev in events if (q := ev.get("quality")) is not None]
+    score = [float(s) for ev in events if (s := ev.get("score")) is not None]
+    offsets = [
+        _bedtime_offset_min(b) for ev in events if (b := ev.get("bedtime")) is not None
+    ]
     return SleepSummary(
         logged_nights=len(events),
         avg_hours=_mean(hours),
         avg_quality=_mean(quality),
+        avg_score=_mean(score),
+        avg_bedtime=_offset_to_hhmm(sum(offsets) / len(offsets)) if offsets else None,
+        median_bedtime=_offset_to_hhmm(statistics.median(offsets)) if offsets else None,
+        nights_bedtime_before_midnight=sum(
+            1 for o in offsets if o < _MIDNIGHT_OFFSET_MIN
+        ),
+        nights_bedtime_in_target=sum(
+            1
+            for o in offsets
+            if _BEDTIME_TARGET_START_OFFSET_MIN <= o <= _MIDNIGHT_OFFSET_MIN
+        ),
+        nights_with_bedtime=len(offsets),
     )
 
 
@@ -659,6 +796,9 @@ def _recovery_summary(events: Sequence[Event]) -> RecoverySummary:
     # event carried stays None rather than crashing on a missing key.
     soreness = [float(s) for ev in events if (s := ev.get("soreness")) is not None]
     stress = [float(s) for ev in events if (s := ev.get("stress")) is not None]
+    hrv = [float(v) for ev in events if (v := ev.get("hrv")) is not None]
+    rhr = [float(v) for ev in events if (v := ev.get("rhr")) is not None]
+    stress_avg = [float(v) for ev in events if (v := ev.get("stress_avg")) is not None]
     readiness = [
         (str(ev["ts"]), int(r))
         for ev in events
@@ -668,10 +808,13 @@ def _recovery_summary(events: Sequence[Event]) -> RecoverySummary:
         max(readiness, key=lambda tv: tv[0])[1] if readiness else None
     )
     return RecoverySummary(
-        logged_days=len(events),
+        logged_days=len({_event_day(ev) for ev in events}),
         avg_soreness=_mean(soreness),
         avg_stress=_mean(stress),
         avg_readiness=_mean([float(v) for _, v in readiness]),
+        avg_hrv=_mean(hrv),
+        avg_rhr=_mean(rhr),
+        avg_stress_avg=_mean(stress_avg),
         latest_readiness=latest_readiness,
     )
 
@@ -700,8 +843,30 @@ def _derive_flags(
     rate: RateCheck | None,
     projection: Projection | None,
     recent: WeeklyRollup | None,
+    hrv_change: HrvWeekChange | None = None,
+    late_bedtimes: int = 0,
 ) -> tuple[NudgeFlag, ...]:
     flags: list[NudgeFlag] = []
+    if hrv_change is not None and hrv_change.change_pct <= -_HRV_DROP_PCT:
+        flags.append(
+            NudgeFlag(
+                "hrv_drop",
+                2,
+                f"7-day avg HRV {hrv_change.current_avg_ms:.0f} ms is "
+                f"{-hrv_change.change_pct:.0f}% below the previous week "
+                f"({hrv_change.previous_avg_ms:.0f} ms) — under-recovery "
+                f"signal: keep sessions easy and protect sleep (recovery.md).",
+            )
+        )
+    if late_bedtimes >= _LATE_BEDTIME_STREAK:
+        flags.append(
+            NudgeFlag(
+                "late_bedtimes",
+                2,
+                f"{late_bedtimes} nights in a row in bed after midnight — "
+                f"tonight, hit the 23:30-00:00 window (recovery.md).",
+            )
+        )
     if rate is not None:
         if rate.verdict == "too_fast_loss":
             flags.append(NudgeFlag("rate_too_fast", 3, rate.message))
@@ -808,18 +973,31 @@ def _render_recent(week: WeeklyRollup | None) -> str:
     logged = (
         f"- Logged: weight {week.weight.logged_days}d · "
         f"meals {week.meals.logged_days}d · "
-        f"workouts {week.workouts.count} ({week.workouts.total_minutes:.0f} min) · "
+        f"workouts {week.workouts.count} "
+        f"({week.workouts.total_active_minutes:.0f} active min) · "
         f"sleep {week.sleep.logged_nights}n"
     )
     ready = week.recovery.latest_readiness
     ready_str = f" · readiness {ready}/100" if ready is not None else ""
+    hrv = week.recovery.avg_hrv
+    hrv_str = f" · HRV {hrv:.0f} ms" if hrv is not None else ""
+    stress_avg = week.recovery.avg_stress_avg
+    stress_str = f" · stress {stress_avg:.0f}/100" if stress_avg is not None else ""
     avg = (
         f"- Avg: {_fmt(week.meals.avg_kcal_per_logged_day, '.0f')} kcal/"
         f"{_fmt(week.meals.avg_protein_per_logged_day, '.0f')} g protein · "
         f"sleep {_fmt(week.sleep.avg_hours, '.1f')} h · "
-        f"steps {_fmt(week.steps.avg_steps, '.0f')}{ready_str}"
+        f"steps {_fmt(week.steps.avg_steps, '.0f')}"
+        f"{ready_str}{hrv_str}{stress_str}"
     )
-    return "\n".join([header, logged, avg])
+    lines = [header, logged, avg]
+    if week.sleep.nights_with_bedtime:
+        lines.append(
+            f"- Bedtime: median {week.sleep.median_bedtime} · "
+            f"{week.sleep.nights_bedtime_in_target}/"
+            f"{week.sleep.nights_with_bedtime} nights in the 23:30-00:00 target"
+        )
+    return "\n".join(lines)
 
 
 def _rollup_row(w: WeeklyRollup) -> str:
@@ -828,12 +1006,25 @@ def _rollup_row(w: WeeklyRollup) -> str:
     nutr = f"{w.nutrition_coverage_days}{'!' if w.nutrition_sparse else ''}"
     soreness = _fmt(w.recovery.avg_soreness, ".1f")
     stress = _fmt(w.recovery.avg_stress, ".1f")
+    sleep = f"{_fmt(w.sleep.avg_hours, '.1f')}/{_fmt(w.sleep.avg_score, '.0f')}"
+    bed = (
+        f"{w.sleep.median_bedtime} "
+        f"({w.sleep.nights_bedtime_before_midnight}/"
+        f"{w.sleep.nights_bedtime_in_target} of {w.sleep.nights_with_bedtime})"
+        if w.sleep.median_bedtime is not None
+        else "—"
+    )
+    hrv_rhr_strs = (
+        f"{_fmt(w.recovery.avg_hrv, '.0f')}/{_fmt(w.recovery.avg_rhr, '.0f')}/"
+        f"{_fmt(w.recovery.avg_stress_avg, '.0f')}"
+    )
     return (
         f"| {w.week_start}{'*' if w.partial else ''} | {wt} | "
         f"{_fmt(w.meals.avg_kcal_per_logged_day, '.0f')} | "
         f"{_fmt(w.meals.avg_protein_per_logged_day, '.0f')} | "
-        f"{w.workouts.count}({w.workouts.total_minutes:.0f}) | "
-        f"{_fmt(w.sleep.avg_hours, '.1f')} | {_fmt(w.steps.avg_steps, '.0f')} | "
+        f"{w.workouts.count}({w.workouts.total_active_minutes:.0f}) | "
+        f"{sleep} | {bed} | {hrv_rhr_strs} | "
+        f"{_fmt(w.steps.avg_steps, '.0f')} | "
         f"{soreness}/{stress} | "
         f"{nutr} |"
     )
@@ -905,6 +1096,51 @@ def _opt_date(value: str | None) -> date | None:
 
 def _event_day(event: Event) -> date:
     return date.fromisoformat(event["ts"][:10])
+
+
+# Types where a same-``ts`` twin can only be a correction. Device events carry
+# a unique device timestamp (workout) or the canonical noon stamp with a
+# one-per-day import gate (sleep). Everything else legitimately repeats a
+# timestamp — meals logged in one batch, several recovery field-groups sharing
+# the noon stamp (hrv row + stress_avg row) — and must never be collapsed.
+_CORRECTABLE_TYPES = frozenset({"workout", "sleep"})
+
+
+def _supersede_corrections(events: Sequence[Event]) -> list[Event]:
+    """Collapse corrections: of workout/sleep events sharing ``(type, ts)``,
+    the last wins.
+
+    The log is append-only, so an enrichment/correction (e.g. a backfilled
+    workout gaining ``moving_min``) is a NEW line with the same ``ts`` as the
+    event it supersedes. Aggregating both would double-count, so every reader
+    in this module funnels events through here first. Input order is the
+    read-side order (ts-ascending, file order within a ts), making "last" the
+    most recently appended.
+    """
+    latest: dict[tuple[str, str], int] = {}
+    keep: list[Event | None] = []
+    for ev in events:
+        if ev["type"] not in _CORRECTABLE_TYPES:
+            keep.append(ev)
+            continue
+        key = (ev["type"], ev["ts"])
+        if key in latest:
+            keep[latest[key]] = None  # superseded by this later copy
+        latest[key] = len(keep)
+        keep.append(ev)
+    return [ev for ev in keep if ev is not None]
+
+
+def _bedtime_offset_min(hhmm: str) -> int:
+    """Bedtime ``HH:MM`` -> minutes since noon (23:30 -> 690, 00:30 -> 750)."""
+    hours, minutes = hhmm.split(":")
+    return (int(hours) * 60 + int(minutes) - _MIDNIGHT_OFFSET_MIN) % 1440
+
+
+def _offset_to_hhmm(offset_min: float) -> str:
+    """Inverse of :func:`_bedtime_offset_min` (rounds to the minute)."""
+    total = (int(round(offset_min)) + _MIDNIGHT_OFFSET_MIN) % 1440
+    return f"{total // 60:02d}:{total % 60:02d}"
 
 
 def _week_start(day: date) -> date:

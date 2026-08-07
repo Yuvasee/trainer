@@ -475,3 +475,74 @@ def test_normalize_kind_is_case_insensitive_and_trims() -> None:
 def test_normalize_kind_unknown_returns_original_unchanged() -> None:
     assert normalize_kind("crossfit") == ("crossfit", False)
     assert normalize_kind("HIIT") == ("HIIT", False)  # original case preserved
+
+
+def test_workout_enrichment_fields_accepted() -> None:
+    ev = validate_event(
+        {
+            "ts": "2026-08-06T06:53:24",
+            "type": "workout",
+            "kind": "cycling",
+            "duration_min": 91.08,
+            "moving_min": 53.77,
+            "distance_km": 18.15,
+            "avg_hr": 114,
+            "kcal": 748,
+            "source": "garmin",
+        }
+    )
+    assert ev["moving_min"] == 53.77
+
+
+def test_workout_enrichment_fields_range_checked() -> None:
+    base = {
+        "ts": "2026-08-06T06:53:24",
+        "type": "workout",
+        "kind": "cycling",
+        "duration_min": 30.0,
+    }
+    with pytest.raises(SchemaError, match="moving_min"):
+        validate_event({**base, "moving_min": -1.0})
+    with pytest.raises(SchemaError, match="avg_hr"):
+        validate_event({**base, "avg_hr": 300})
+    with pytest.raises(SchemaError, match="kcal"):
+        validate_event({**base, "kcal": -5})
+    with pytest.raises(SchemaError, match="distance_km"):
+        validate_event({**base, "distance_km": -0.1})
+
+
+def test_sleep_stage_minutes_accepted_and_bounded() -> None:
+    ev = validate_event(
+        {
+            "ts": "2026-08-05T12:00:00",
+            "type": "sleep",
+            "hours": 6.58,
+            "deep_min": 120,
+            "rem_min": 34,
+            "light_min": 241,
+            "awake_min": 1,
+            "source": "garmin",
+        }
+    )
+    assert ev["deep_min"] == 120
+    with pytest.raises(SchemaError, match="rem_min"):
+        validate_event(
+            {"ts": "2026-08-05T12:00:00", "type": "sleep", "hours": 7.0,
+             "rem_min": 2000}
+        )
+
+
+def test_recovery_stress_avg_accepted_and_satisfies_require_any() -> None:
+    ev = validate_event(
+        {
+            "ts": "2026-08-05T12:00:00",
+            "type": "recovery",
+            "stress_avg": 21,
+            "source": "garmin",
+        }
+    )
+    assert ev["stress_avg"] == 21
+    with pytest.raises(SchemaError, match="stress_avg"):
+        validate_event(
+            {"ts": "2026-08-05T12:00:00", "type": "recovery", "stress_avg": 101}
+        )

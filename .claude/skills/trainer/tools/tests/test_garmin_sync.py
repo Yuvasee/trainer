@@ -13,8 +13,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from tools.garmin_sync import (
+    backfill_plan,
     day_events,
+    sleep_event,
     steps_events,
+    stress_event,
     workout_events,
 )
 from tools.log import append_event, import_events, read_events
@@ -27,7 +30,17 @@ SLEEP_PAYLOAD = {
         # Wall-clock 01:26 / 07:34 encoded as fake-UTC epoch ms.
         "sleepStartTimestampLocal": 1_768_181_160_000,  # 2026-01-12T01:26:00Z
         "sleepEndTimestampLocal": 1_768_203_240_000,  # 2026-01-12T07:34:00Z
+        # Stage seconds as the real API reports them (verified 2026-08-07).
+        "deepSleepSeconds": 7200,
+        "remSleepSeconds": 2040,
+        "lightSleepSeconds": 12660,
+        "awakeSleepSeconds": 60,
     }
+}
+STRESS_PAYLOAD = {
+    "calendarDate": "2026-07-12",
+    "maxStressLevel": 93,
+    "avgStressLevel": 21,
 }
 HRV_PAYLOAD = {"hrvSummary": {"lastNightAvg": 54, "status": "BALANCED"}}
 RHR_PAYLOAD = {
@@ -66,6 +79,10 @@ def test_day_events_full_payloads() -> None:
     assert sleep_ev["bedtime"] == "01:26"
     assert sleep_ev["wake_time"] == "07:34"
     assert sleep_ev["source"] == "garmin"
+    assert sleep_ev["deep_min"] == 120
+    assert sleep_ev["rem_min"] == 34
+    assert sleep_ev["light_min"] == 211
+    assert sleep_ev["awake_min"] == 1
     assert recovery_ev == {
         "type": "recovery",
         "ts": "2026-07-12T12:00:00",
@@ -122,6 +139,45 @@ def test_day_events_zero_sleep_skipped() -> None:
         readiness=None,
     )
     assert events == []
+
+
+def test_day_events_emits_standalone_stress_recovery_event() -> None:
+    # stress_avg must be its OWN recovery event so the per-field import dedup
+    # lets it land on days whose hrv/rhr row predates the field.
+    events = day_events(
+        "2026-07-12",
+        sleep=None,
+        hrv=HRV_PAYLOAD,
+        rhr=None,
+        body_battery=None,
+        readiness=None,
+        stress=STRESS_PAYLOAD,
+    )
+    assert [ev["type"] for ev in events] == ["recovery", "recovery"]
+    hrv_ev, stress_ev = events
+    assert hrv_ev["hrv"] == 54 and "stress_avg" not in hrv_ev
+    assert stress_ev == {
+        "type": "recovery",
+        "ts": "2026-07-12T12:00:00",
+        "stress_avg": 21,
+        "source": "garmin",
+    }
+    for ev in events:
+        validate_event(ev)
+
+
+def test_stress_event_negative_means_no_data() -> None:
+    assert stress_event("2026-07-12", {"avgStressLevel": -1}) is None
+    assert stress_event("2026-07-12", None) is None
+    assert stress_event("2026-07-12", {}) is None
+
+
+def test_sleep_event_stage_fields_optional() -> None:
+    ev = sleep_event("2026-07-12", {"dailySleepDTO": {"sleepTimeSeconds": 7 * 3600}})
+    assert ev is not None
+    assert ev["hours"] == 7.0
+    assert "deep_min" not in ev and "rem_min" not in ev
+    validate_event(ev)
 
 
 def test_steps_events_maps_and_skips_empty_days() -> None:
@@ -192,6 +248,158 @@ def test_steps_events_excludes_accumulating_today() -> None:
     ]
     events = steps_events(rows, before="2026-07-15")
     assert [ev["ts"][:10] for ev in events] == ["2026-07-14"]
+
+
+def test_workout_events_maps_moving_distance_hr_kcal() -> None:
+    # Real API shape (verified 2026-08-07): a ride whose tracking wasn't
+    # stopped — duration 91 min but movingDuration 54 min.
+    events = workout_events(
+        [
+            {
+                "startTimeLocal": "2026-08-06 06:53:24",
+                "duration": 5464.5,
+                "movingDuration": 3226.0,
+                "distance": 18154.78,
+                "averageHR": 114.0,
+                "calories": 748.0,
+                "activityType": {"typeKey": "cycling"},
+            },
+            {  # strength session: no distance/moving; averageHR 0 -> dropped
+                "startTimeLocal": "2026-08-06 18:00:00",
+                "duration": 2700.0,
+                "movingDuration": 0.0,
+                "distance": 0.0,
+                "averageHR": 0.0,
+                "activityType": {"typeKey": "strength_training"},
+            },
+        ]
+    )
+    ride, lift = events
+    assert ride["duration_min"] == 91.08
+    assert ride["moving_min"] == 53.77
+    assert ride["distance_km"] == 18.15
+    assert ride["avg_hr"] == 114
+    assert ride["kcal"] == 748
+    assert "moving_min" not in lift and "distance_km" not in lift
+    assert "avg_hr" not in lift and "kcal" not in lift
+    for ev in events:
+        validate_event(ev)
+
+
+def test_backfill_plan_splits_imports_and_corrections() -> None:
+    existing = [
+        # Garmin workout logged before the enrichment fields existed.
+        {
+            "type": "workout",
+            "ts": "2026-08-05T09:23:27",
+            "kind": "cycling",
+            "duration_min": 39.84,
+            "source": "garmin",
+        },
+        # Garmin sleep already enriched (idempotency: must NOT re-correct).
+        {
+            "type": "sleep",
+            "ts": "2026-08-05T12:00:00",
+            "hours": 6.6,
+            "deep_min": 120,
+            "source": "garmin",
+        },
+        # Manual sleep on another day: must never be touched.
+        {"type": "sleep", "ts": "2026-08-03T07:10:00", "hours": 6.0},
+    ]
+    fresh = [
+        # Enriched copy of the existing workout -> correction (merged).
+        {
+            "type": "workout",
+            "ts": "2026-08-05T09:23:27",
+            "kind": "cycling",
+            "duration_min": 39.84,
+            "moving_min": 35.5,
+            "source": "garmin",
+        },
+        # Unknown workout ts -> plain import.
+        {
+            "type": "workout",
+            "ts": "2026-08-04T07:42:51",
+            "kind": "cycling",
+            "duration_min": 32.4,
+            "moving_min": 20.1,
+            "source": "garmin",
+        },
+        # Already-enriched sleep -> nothing.
+        {
+            "type": "sleep",
+            "ts": "2026-08-05T12:00:00",
+            "hours": 6.6,
+            "deep_min": 120,
+            "source": "garmin",
+        },
+        # Garmin copy of a manually logged day -> nothing (manual wins).
+        {
+            "type": "sleep",
+            "ts": "2026-08-03T12:00:00",
+            "hours": 6.1,
+            "deep_min": 90,
+            "source": "garmin",
+        },
+        # Sleep for a day with no event at all -> import.
+        {
+            "type": "sleep",
+            "ts": "2026-08-02T12:00:00",
+            "hours": 7.2,
+            "deep_min": 95,
+            "source": "garmin",
+        },
+        # Recovery always routes to the import gate (per-field dedup there).
+        {
+            "type": "recovery",
+            "ts": "2026-08-05T12:00:00",
+            "stress_avg": 21,
+            "source": "garmin",
+        },
+    ]
+    imports, corrections = backfill_plan(existing, fresh)
+    assert [(ev["type"], ev["ts"]) for ev in imports] == [
+        ("workout", "2026-08-04T07:42:51"),
+        ("sleep", "2026-08-02T12:00:00"),
+        ("recovery", "2026-08-05T12:00:00"),
+    ]
+    assert len(corrections) == 1
+    corrected = corrections[0]
+    assert corrected["ts"] == "2026-08-05T09:23:27"
+    assert corrected["moving_min"] == 35.5
+    assert corrected["duration_min"] == 39.84  # merged, nothing lost
+
+
+def test_backfill_plan_correction_uses_latest_logged_copy() -> None:
+    # A day already corrected once: the LATEST copy has the fields, so a
+    # re-run plans nothing even though the oldest line still lacks them.
+    existing = [
+        {
+            "type": "sleep",
+            "ts": "2026-08-05T12:00:00",
+            "hours": 6.6,
+            "source": "garmin",
+        },
+        {
+            "type": "sleep",
+            "ts": "2026-08-05T12:00:00",
+            "hours": 6.6,
+            "deep_min": 120,
+            "source": "garmin",
+        },
+    ]
+    fresh = [
+        {
+            "type": "sleep",
+            "ts": "2026-08-05T12:00:00",
+            "hours": 6.6,
+            "deep_min": 120,
+            "source": "garmin",
+        }
+    ]
+    imports, corrections = backfill_plan(existing, fresh)
+    assert imports == [] and corrections == []
 
 
 def test_workout_events_since_drops_pre_handover_activities() -> None:

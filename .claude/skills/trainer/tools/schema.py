@@ -78,7 +78,12 @@ class WeightEvent(BaseEvent):
 
 class WorkoutEvent(BaseEvent):
     kind: str  # e.g. "strength", "run", "mobility"
-    duration_min: float
+    duration_min: float  # elapsed time (kept for back-compat; can be inflated
+    #                      when tracking wasn't stopped — prefer moving_min)
+    moving_min: NotRequired[float]  # device moving time — the honest load number
+    distance_km: NotRequired[float]
+    avg_hr: NotRequired[int]  # session average heart rate, bpm
+    kcal: NotRequired[int]  # device-estimated active calories
     notes: NotRequired[str]
     source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
 
@@ -96,6 +101,10 @@ class SleepEvent(BaseEvent):
     score: NotRequired[int]  # 0-100 raw device sleep score (e.g. Garmin)
     bedtime: NotRequired[str]  # 24-hour "HH:MM" ("01:26" = after midnight)
     wake_time: NotRequired[str]  # 24-hour "HH:MM"
+    deep_min: NotRequired[int]  # device sleep-stage minutes
+    rem_min: NotRequired[int]
+    light_min: NotRequired[int]
+    awake_min: NotRequired[int]
     source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
 
 
@@ -112,6 +121,7 @@ class RecoveryEvent(BaseEvent):
     hrv: NotRequired[int]  # overnight HRV, ms (device-reported)
     rhr: NotRequired[int]  # resting heart rate, bpm
     body_battery: NotRequired[int]  # 0-100 (Garmin Body Battery)
+    stress_avg: NotRequired[int]  # 0-100 all-day average stress (Garmin)
     notes: NotRequired[str]
     source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
 
@@ -324,8 +334,21 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
     ),
     "workout": _FieldSpec(
         required={"kind": str, "duration_min": float},
-        optional={"notes": str, "source": str},
-        constraints={"duration_min": _non_negative},
+        optional={
+            "moving_min": float,
+            "distance_km": float,
+            "avg_hr": int,
+            "kcal": int,
+            "notes": str,
+            "source": str,
+        },
+        constraints={
+            "duration_min": _non_negative,
+            "moving_min": _non_negative,
+            "distance_km": _non_negative,
+            "avg_hr": _in_range(25, 250),
+            "kcal": _in_range(0, 10000),
+        },
     ),
     "meal": _FieldSpec(
         required={"kcal": float, "protein_g": float},
@@ -339,6 +362,10 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
             "score": int,
             "bedtime": str,
             "wake_time": str,
+            "deep_min": int,
+            "rem_min": int,
+            "light_min": int,
+            "awake_min": int,
             "source": str,
         },
         constraints={
@@ -347,6 +374,10 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
             "score": _in_range(0, 100),
             "bedtime": _hhmm,
             "wake_time": _hhmm,
+            "deep_min": _in_range(0, 1440),
+            "rem_min": _in_range(0, 1440),
+            "light_min": _in_range(0, 1440),
+            "awake_min": _in_range(0, 1440),
         },
     ),
     "steps": _FieldSpec(
@@ -363,11 +394,21 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
             "hrv": int,
             "rhr": int,
             "body_battery": int,
+            "stress_avg": int,
             "notes": str,
             "source": str,
         },
         require_any=frozenset(
-            {"soreness", "stress", "readiness", "hrv", "rhr", "body_battery", "notes"}
+            {
+                "soreness",
+                "stress",
+                "readiness",
+                "hrv",
+                "rhr",
+                "body_battery",
+                "stress_avg",
+                "notes",
+            }
         ),
         constraints={
             "soreness": _ONE_TO_FIVE,
@@ -376,6 +417,7 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
             "hrv": _in_range(1, 300),
             "rhr": _in_range(20, 150),
             "body_battery": _in_range(0, 100),
+            "stress_avg": _in_range(0, 100),
         },
     ),
     "adherence": _FieldSpec(

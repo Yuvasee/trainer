@@ -8,10 +8,11 @@ directly (``python3 tools/cli.py ...``) resolves the package without an install
 step.
 
 Subcommands:
-  cli.py log ...      -> tools.log.main
-  cli.py metrics ...  -> tools.metrics.main
-  cli.py report ...   -> tools.report.main
-  cli.py init         -> create ~/.trainer and seed missing files from templates/
+  cli.py log ...       -> tools.log.main
+  cli.py metrics ...   -> tools.metrics.main
+  cli.py report ...    -> tools.report.main
+  cli.py dashboard ... -> tools.dashboard.main (static HTML dashboard)
+  cli.py init          -> create ~/.trainer and seed missing files from templates/
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ if __package__ in (None, ""):
 
 import shutil  # noqa: E402
 
+import tools.dashboard as dashboard_tool  # noqa: E402
 import tools.log as log_tool  # noqa: E402
 import tools.metrics as metrics_tool  # noqa: E402
 import tools.report as report_tool  # noqa: E402
@@ -42,11 +44,12 @@ from tools.paths import (  # noqa: E402
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
 
 USAGE = (
-    "usage: cli.py <log|metrics|report|init> ...\n"
-    "  log ...      append/query the event log\n"
-    "  metrics ...  targets/trend/rate/projection/report\n"
-    "  report ...   rollup/nudge/today\n"
-    "  init         create ~/.trainer and seed missing files from templates"
+    "usage: cli.py <log|metrics|report|dashboard|init> ...\n"
+    "  log ...       append/query the event log\n"
+    "  metrics ...   targets/trend/rate/projection/report\n"
+    "  report ...    rollup/nudge/today\n"
+    "  dashboard ... generate the local HTML dashboard\n"
+    "  init          create ~/.trainer and seed missing files from templates"
 )
 
 
@@ -63,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
         return metrics_tool.main(rest)
     if command == "report":
         return report_tool.main(rest)
+    if command == "dashboard":
+        return dashboard_tool.main(rest)
     if command == "init":
         return _cmd_init()
     print(f"error: unknown command {command!r}\n{USAGE}", file=sys.stderr)

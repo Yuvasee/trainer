@@ -177,6 +177,13 @@ calorie/trend correlation (so don't over-interpret intake numbers there);
 `nudge`/`today` read the latest `readiness` and lead with a back-off when it's
 below 40 (recovery overrides training load — see "Plan adaptation" / safety).
 
+**`cli.py dashboard`** regenerates `~/.trainer/dashboard.html` — the user's
+local visual dashboard over all logged data (weight/sleep/recovery/training/
+steps/nutrition + today's flags). The daily job refreshes it after the Garmin
+sync; run it manually after any bulk data change (import, backfill, plan/goal
+edit) so what the user sees stays current. If the user asks to "обновить
+график/дашборд", this command is the whole answer.
+
 ---
 
 ## Knowledge — load on demand via INDEX

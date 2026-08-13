@@ -128,6 +128,14 @@ back programmatically. Full call signatures in SKILL.md.
   with sparse meal coverage), `nudge` (compute "what now?"; leads with back-off
   on low `readiness`), `today` (write `~/.trainer/today.md`). Degrades gracefully
   on missing data.
+- `cli.py dashboard` — generate `~/.trainer/dashboard.html`, a self-contained
+  offline page visualizing everything (weight bars+EMA, sleep stages+bedtime
+  vs the 23:30–00:00 target, HRV/RHR/stress/Body Battery/readiness minis,
+  weekly training minutes by kind, steps, nutrition vs targets, nudge flags).
+  All numbers come from `tools/report.py`/`tools/metrics.py` in Python; the
+  page's JS only draws. Template: `tools/dashboard_template.html`. The daily
+  launchd job regenerates it after the Garmin sync — "refresh" = reload the
+  file.
 
 `routines/daily_nudge.md` defines the stubbed proactive routine (review data →
 run metrics/report → write `today.md`); no external delivery in the MVP.

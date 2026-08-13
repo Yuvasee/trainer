@@ -241,7 +241,27 @@ back-off recommendation (recovery overrides training load).
 
 Flags: `--json`, `--as-of YYYY-MM-DD` (default today), `--span-days`.
 
-### 3.4 Module map
+### 3.4 `dashboard` — the local HTML dashboard
+
+```bash
+python3 tools/cli.py dashboard [--out PATH] [--as-of YYYY-MM-DD]
+```
+
+Generates `~/.trainer/dashboard.html` — one self-contained offline page (no
+server, no network, both themes) visualizing everything in the log: weight
+bars + EMA trend + goal line, sleep-stage stacks + a bedtime strip with the
+23:30–00:00 target band, recovery minis (HRV, resting HR, all-day stress,
+Body Battery, readiness), weekly training minutes stacked by canonical kind,
+daily steps, nutrition vs computed targets, and the day's nudge flags. A
+range toggle switches "весь период" / "последний месяц"; every chart has a
+hover tooltip and a table view. All numbers are computed in Python via
+`tools/report.py`/`tools/metrics.py` (corrections superseded, kinds folded,
+moving-time preferred) — the page's JS only draws. The daily launchd job
+regenerates the file after the Garmin sync, so "refreshing" is just reloading
+it in the browser. Template: `tools/dashboard_template.html` (palette
+validated for both themes, incl. CVD checks).
+
+### 3.5 Module map
 
 | Module | Role |
 |--------|------|
@@ -250,8 +270,9 @@ Flags: `--json`, `--as-of YYYY-MM-DD` (default today), `--span-days`.
 | `tools/garmin.py` | Pure Garmin-CSV → validated events parser (mapping table + duration/score parsers). |
 | `tools/metrics.py` | BMR/TDEE, calorie/macro targets, EMA trend, rate + safety, projection. |
 | `tools/report.py` | Weekly rollups, history summary, daily-nudge composition. |
+| `tools/dashboard.py` | Payload builder + writer for the static HTML dashboard (`dashboard_template.html`). |
 | `tools/paths.py` | Resolves `~/.trainer/` (or `$TRAINER_HOME`) and seeds it. |
-| `tools/cli.py` | Single dispatcher (`log`/`metrics`/`report`/`init`). |
+| `tools/cli.py` | Single dispatcher (`log`/`metrics`/`report`/`dashboard`/`init`). |
 
 ---
 

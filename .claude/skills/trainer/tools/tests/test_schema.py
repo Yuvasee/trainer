@@ -509,6 +509,8 @@ def test_workout_enrichment_fields_range_checked() -> None:
         validate_event({**base, "kcal": -5})
     with pytest.raises(SchemaError, match="distance_km"):
         validate_event({**base, "distance_km": -0.1})
+    with pytest.raises(SchemaError, match="avg_cadence_spm"):
+        validate_event({**base, "avg_cadence_spm": 400})
 
 
 def test_sleep_stage_minutes_accepted_and_bounded() -> None:

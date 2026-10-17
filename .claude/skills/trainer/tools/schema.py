@@ -83,6 +83,7 @@ class WorkoutEvent(BaseEvent):
     moving_min: NotRequired[float]  # device moving time — the honest load number
     distance_km: NotRequired[float]
     avg_hr: NotRequired[int]  # session average heart rate, bpm
+    avg_cadence_spm: NotRequired[int]  # running cadence, steps/min (runs only)
     kcal: NotRequired[int]  # device-estimated active calories
     notes: NotRequired[str]
     source: NotRequired[str]  # provenance, e.g. "manual", "garmin"
@@ -338,6 +339,7 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
             "moving_min": float,
             "distance_km": float,
             "avg_hr": int,
+            "avg_cadence_spm": int,
             "kcal": int,
             "notes": str,
             "source": str,
@@ -347,6 +349,7 @@ _FIELD_SPECS: dict[EventType, _FieldSpec] = {
             "moving_min": _non_negative,
             "distance_km": _non_negative,
             "avg_hr": _in_range(25, 250),
+            "avg_cadence_spm": _in_range(60, 260),
             "kcal": _in_range(0, 10000),
         },
     ),

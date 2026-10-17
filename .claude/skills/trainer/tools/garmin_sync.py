@@ -75,7 +75,13 @@ SOURCE = "garmin"
 # Fields added to the schema after the first sync deployments; ``backfill``
 # appends a correction for an existing garmin event when the fresh API copy
 # carries one of these and the logged copy doesn't.
-WORKOUT_ENRICH_FIELDS = ("moving_min", "distance_km", "avg_hr", "kcal")
+WORKOUT_ENRICH_FIELDS = (
+    "moving_min",
+    "distance_km",
+    "avg_hr",
+    "avg_cadence_spm",
+    "kcal",
+)
 SLEEP_ENRICH_FIELDS = ("deep_min", "rem_min", "light_min", "awake_min")
 
 
@@ -323,6 +329,10 @@ def workout_events(
         avg_hr = _int(row.get("averageHR"))
         if avg_hr is not None and 25 <= avg_hr <= 250:  # else drop field, not event
             event["avg_hr"] = avg_hr
+        # Only the running key: bike cadence is rpm, a different unit.
+        cadence = _int(row.get("averageRunningCadenceInStepsPerMinute"))
+        if cadence is not None and 60 <= cadence <= 260:
+            event["avg_cadence_spm"] = cadence
         kcal = _int(row.get("calories"))
         if kcal is not None and kcal > 0:
             event["kcal"] = kcal

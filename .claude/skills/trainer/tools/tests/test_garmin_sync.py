@@ -286,6 +286,58 @@ def test_workout_events_maps_moving_distance_hr_kcal() -> None:
         validate_event(ev)
 
 
+def test_workout_events_maps_running_cadence_only() -> None:
+    # Real API shape (verified 2026-10-18): runs carry steps/min; rides carry
+    # rpm under a different key, which must not leak into avg_cadence_spm.
+    run, ride, glitch = workout_events(
+        [
+            {
+                "startTimeLocal": "2026-10-16 09:25:05",
+                "duration": 5110.0,
+                "averageRunningCadenceInStepsPerMinute": 150.890625,
+                "activityType": {"typeKey": "running"},
+            },
+            {
+                "startTimeLocal": "2026-10-16 18:00:00",
+                "duration": 1800.0,
+                "averageBikingCadenceInRevPerMinute": 82.0,
+                "activityType": {"typeKey": "cycling"},
+            },
+            {  # sensor glitch -> drop field, keep event
+                "startTimeLocal": "2026-10-17 08:25:06",
+                "duration": 2858.0,
+                "averageRunningCadenceInStepsPerMinute": 0.0,
+                "activityType": {"typeKey": "running"},
+            },
+        ]
+    )
+    assert run["avg_cadence_spm"] == 151
+    assert "avg_cadence_spm" not in ride
+    assert "avg_cadence_spm" not in glitch
+    for ev in (run, ride, glitch):
+        validate_event(ev)
+
+
+def test_backfill_plan_adds_cadence_to_enriched_run() -> None:
+    logged_run = {
+        "type": "workout",
+        "ts": "2026-10-16T09:25:05",
+        "kind": "run",
+        "duration_min": 85.17,
+        "moving_min": 84.74,
+        "distance_km": 11.91,
+        "avg_hr": 136,
+        "kcal": 985,
+        "source": "garmin",
+    }
+    fresh_run = {**logged_run, "avg_cadence_spm": 151}
+    imports, corrections = backfill_plan([logged_run], [fresh_run])
+    assert imports == []
+    assert corrections == [fresh_run]
+    # Idempotent once the corrected copy is logged.
+    assert backfill_plan([logged_run, fresh_run], [fresh_run]) == ([], [])
+
+
 def test_backfill_plan_splits_imports_and_corrections() -> None:
     existing = [
         # Garmin workout logged before the enrichment fields existed.

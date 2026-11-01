@@ -28,7 +28,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import cast
 
-from tools.log import read_events
+from tools.log import _recovery_data_fields, read_events
 from tools.metrics import (
     BmrTdee,
     Goals,
@@ -1100,26 +1100,41 @@ def _event_day(event: Event) -> date:
 
 # Types where a same-``ts`` twin can only be a correction. Device events carry
 # a unique device timestamp (workout) or the canonical noon stamp with a
-# one-per-day import gate (sleep). Everything else legitimately repeats a
-# timestamp — meals logged in one batch, several recovery field-groups sharing
-# the noon stamp (hrv row + stress_avg row) — and must never be collapsed.
-_CORRECTABLE_TYPES = frozenset({"workout", "sleep"})
+# one-per-day import gate (sleep, steps). Everything else legitimately repeats
+# a timestamp — meals logged in one batch — and must never be collapsed.
+# Recovery is the exception handled per metric: several field-groups share the
+# noon stamp (hrv row + stress_avg row), so a later copy supersedes only the
+# metrics it carries.
+_CORRECTABLE_TYPES = frozenset({"workout", "sleep", "steps"})
 
 
 def _supersede_corrections(events: Sequence[Event]) -> list[Event]:
-    """Collapse corrections: of workout/sleep events sharing ``(type, ts)``,
-    the last wins.
+    """Collapse corrections: of workout/sleep/steps events sharing
+    ``(type, ts)``, the last wins; for recovery, the last value of each metric
+    at a ``ts`` wins.
 
     The log is append-only, so an enrichment/correction (e.g. a backfilled
-    workout gaining ``moving_min``) is a NEW line with the same ``ts`` as the
-    event it supersedes. Aggregating both would double-count, so every reader
-    in this module funnels events through here first. Input order is the
-    read-side order (ts-ascending, file order within a ts), making "last" the
-    most recently appended.
+    workout gaining ``moving_min``, a synced Body Battery converging on its
+    final value) is a NEW line with the same ``ts`` as the event it
+    supersedes. Aggregating both would double-count, so every reader in this
+    module funnels events through here first. Input order is the read-side
+    order (ts-ascending, file order within a ts), making "last" the most
+    recently appended. A recovery event stripped of every metric is dropped.
     """
     latest: dict[tuple[str, str], int] = {}
+    latest_metric: dict[tuple[str, str], int] = {}
     keep: list[Event | None] = []
     for ev in events:
+        if ev["type"] == "recovery":
+            for metric in _recovery_data_fields(ev):
+                key = (ev["ts"], metric)
+                if key in latest_metric:
+                    keep[latest_metric[key]] = _drop_recovery_metric(
+                        keep[latest_metric[key]], metric
+                    )
+                latest_metric[key] = len(keep)
+            keep.append(ev)
+            continue
         if ev["type"] not in _CORRECTABLE_TYPES:
             keep.append(ev)
             continue
@@ -1129,6 +1144,13 @@ def _supersede_corrections(events: Sequence[Event]) -> list[Event]:
         latest[key] = len(keep)
         keep.append(ev)
     return [ev for ev in keep if ev is not None]
+
+
+def _drop_recovery_metric(event: Event | None, metric: str) -> Event | None:
+    if event is None:
+        return None
+    remaining = cast(Event, {k: v for k, v in event.items() if k != metric})
+    return remaining if _recovery_data_fields(remaining) else None
 
 
 def _bedtime_offset_min(hhmm: str) -> int:

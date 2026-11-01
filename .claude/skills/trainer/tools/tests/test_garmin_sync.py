@@ -10,9 +10,12 @@ path through the shared ``import_events`` dedup gate.
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
+from typing import Any
 
 from tools.garmin_sync import (
+    apply_plan,
     backfill_plan,
     day_events,
     sleep_event,
@@ -21,6 +24,7 @@ from tools.garmin_sync import (
     workout_events,
 )
 from tools.log import append_event, import_events, read_events
+from tools.report import summarize_week
 from tools.schema import new_event, validate_event
 
 SLEEP_PAYLOAD = {
@@ -469,3 +473,258 @@ def test_workout_events_since_drops_pre_handover_activities() -> None:
     ]
     events = workout_events(rows, since="2026-07-15")
     assert [ev["ts"] for ev in events] == ["2026-07-15T09:00:00"]
+
+
+# ---------------------------------------------------------------------------
+# Convergence: a sync before wake-up / watch upload logs partial night values;
+# later runs re-fetch the window and append same-ts corrections.
+# Payload shapes and values are the real 2026-10-22 / 2026-10-30 API responses.
+# ---------------------------------------------------------------------------
+
+DAY_1022 = "2026-10-22"
+HRV_1022 = {"hrvSummary": {"calendarDate": DAY_1022, "lastNightAvg": 54}}
+RHR_1022 = {
+    "allMetrics": {
+        "metricsMap": {
+            "WELLNESS_RESTING_HEART_RATE": [{"value": 52.0, "calendarDate": DAY_1022}]
+        }
+    }
+}
+READINESS_1022 = [
+    {
+        "calendarDate": DAY_1022,
+        "timestampLocal": "2026-10-22T09:38:36.0",
+        "score": 60,
+        "level": "MODERATE",
+    }
+]
+BB_DESCRIPTORS = [
+    {
+        "bodyBatteryValueDescriptorIndex": 0,
+        "bodyBatteryValueDescriptorKey": "timestamp",
+    },
+    {
+        "bodyBatteryValueDescriptorIndex": 1,
+        "bodyBatteryValueDescriptorKey": "bodyBatteryLevel",
+    },
+]
+# Only the early-night points had uploaded at sync time.
+BB_1022_PARTIAL = [
+    {
+        "date": DAY_1022,
+        "charged": 2,
+        "drained": 0,
+        "bodyBatteryValuesArray": [[1792618560000, 19], [1792622160000, 21]],
+        "bodyBatteryValueDescriptorDTOList": BB_DESCRIPTORS,
+    }
+]
+BB_1022_FINAL = [
+    {
+        "date": DAY_1022,
+        "charged": 59,
+        "drained": 60,
+        "bodyBatteryValuesArray": [
+            [1792618560000, 19],
+            [1792644660000, 70],
+            [1792650960000, 78],
+            [1792673280000, 56],
+            [1792674000000, 56],
+            [1792701720000, 20],
+        ],
+        "bodyBatteryValueDescriptorDTOList": BB_DESCRIPTORS,
+    }
+]
+
+
+def _sync_day(
+    log: Path, day: str, **payloads: Any
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """One sync run for ``day``: build, plan against the log, append."""
+    built = [validate_event(ev) for ev in day_events(day, **payloads)]
+    plan = backfill_plan(read_events(path=log), built, converge_since=day)
+    apply_plan(*plan, path=log)
+    return plan
+
+
+def _payloads_1022(body_battery: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "sleep": None,
+        "hrv": HRV_1022,
+        "rhr": RHR_1022,
+        "body_battery": body_battery,
+        "readiness": READINESS_1022,
+    }
+
+
+def test_partial_then_complete_body_battery_yields_one_correction(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "log.jsonl"
+    imports, corrections = _sync_day(log, DAY_1022, **_payloads_1022(BB_1022_PARTIAL))
+    assert corrections == []
+    assert [ev["body_battery"] for ev in imports] == [21]
+
+    imports, corrections = _sync_day(log, DAY_1022, **_payloads_1022(BB_1022_FINAL))
+    assert imports == []
+    assert corrections == [
+        {
+            "type": "recovery",
+            "ts": "2026-10-22T12:00:00",
+            "source": "garmin",
+            "body_battery": 78,
+        }
+    ]
+    assert len(read_events(path=log)) == 2  # original line kept, correction appended
+
+
+def test_rerun_after_correction_appends_nothing(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    _sync_day(log, DAY_1022, **_payloads_1022(BB_1022_PARTIAL))
+    _sync_day(log, DAY_1022, **_payloads_1022(BB_1022_FINAL))
+    before = log.read_text()
+
+    assert _sync_day(log, DAY_1022, **_payloads_1022(BB_1022_FINAL)) == ([], [])
+    assert log.read_text() == before
+
+
+def test_unchanged_values_append_nothing(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    _sync_day(log, DAY_1022, **_payloads_1022(BB_1022_FINAL))
+    before = log.read_text()
+
+    assert _sync_day(log, DAY_1022, **_payloads_1022(BB_1022_FINAL)) == ([], [])
+    assert log.read_text() == before
+
+
+def test_late_wakeup_fills_missing_metrics_and_corrects_rhr(tmp_path: Path) -> None:
+    # 2026-10-30, synced 09:30, woke 09:30: HRV/readiness/sleep not computed
+    # yet, rhr and Body Battery partial. The import gate alone would block the
+    # hrv/readiness forever (the day already "has" recovery metrics).
+    day = "2026-10-30"
+    log = tmp_path / "log.jsonl"
+    rhr = {
+        "allMetrics": {
+            "metricsMap": {
+                "WELLNESS_RESTING_HEART_RATE": [{"value": 52.0, "calendarDate": day}]
+            }
+        }
+    }
+    bb_partial = [
+        {
+            "date": day,
+            "bodyBatteryValuesArray": [[1793311200000, 19], [1793322000000, 23]],
+        }
+    ]
+    _sync_day(
+        log,
+        day,
+        sleep={},
+        hrv={},
+        rhr=rhr,
+        body_battery=bb_partial,
+        readiness=[],
+    )
+
+    rhr["allMetrics"]["metricsMap"]["WELLNESS_RESTING_HEART_RATE"][0]["value"] = 47.0
+    bb_final = [
+        {
+            "date": day,
+            "bodyBatteryValuesArray": [
+                [1793311200000, 19],
+                [1793339820000, 91],
+                [1793344860000, 99],
+                [1793368260000, 63],
+            ],
+        }
+    ]
+    imports, corrections = _sync_day(
+        log,
+        day,
+        sleep=SLEEP_PAYLOAD,
+        hrv={"hrvSummary": {"calendarDate": day, "lastNightAvg": 64}},
+        rhr=rhr,
+        body_battery=bb_final,
+        readiness=[{"calendarDate": day, "score": 8, "level": "POOR"}],
+    )
+    assert [ev["type"] for ev in imports] == ["sleep"]  # first sleep for the day
+    assert corrections == [
+        {
+            "type": "recovery",
+            "ts": f"{day}T12:00:00",
+            "source": "garmin",
+            "hrv": 64,
+            "rhr": 47,
+            "body_battery": 99,
+            "readiness": 8,
+        }
+    ]
+    # The report reads the corrected values, not an average with the partial.
+    week = summarize_week(
+        read_events(path=log), week_start=date(2026, 10, 26), today=date(2026, 11, 1)
+    )
+    assert week.recovery.avg_rhr == 47.0
+    assert week.recovery.latest_readiness == 8
+
+
+def test_converge_leaves_manual_metrics_and_old_days_alone() -> None:
+    day = "2026-10-30"
+    existing = [
+        new_event("recovery", ts=f"{day}T12:00:00", rhr=52, source="garmin"),
+        # User typed readiness off the watch before the sync could see it.
+        new_event("recovery", ts=f"{day}T09:45:00", readiness=9),
+        new_event("recovery", ts="2026-10-20T12:00:00", rhr=49, source="garmin"),
+    ]
+    fresh = [
+        {
+            "type": "recovery",
+            "ts": f"{day}T12:00:00",
+            "rhr": 52,
+            "readiness": 8,
+            "source": "garmin",
+        },
+        # Before the convergence window: legacy import-gate path, no correction.
+        {
+            "type": "recovery",
+            "ts": "2026-10-20T12:00:00",
+            "rhr": 50,
+            "source": "garmin",
+        },
+    ]
+    imports, corrections = backfill_plan(existing, fresh, converge_since="2026-10-26")
+    assert corrections == []
+    assert [ev["ts"] for ev in imports] == ["2026-10-20T12:00:00"]
+
+
+def test_sleep_and_steps_converge_on_final_values() -> None:
+    sleep_ts = "2026-10-30T12:00:00"
+    steps_ts = "2026-10-29T12:00:00"
+    partial_sleep = {
+        "type": "sleep",
+        "ts": sleep_ts,
+        "hours": 2.4,
+        "bedtime": "01:14",
+        "source": "garmin",
+    }
+    final_sleep = {
+        **partial_sleep,
+        "hours": 7.98,
+        "score": 88,
+        "quality": 4,
+        "wake_time": "09:30",
+    }
+    partial_steps = {"type": "steps", "ts": steps_ts, "count": 7095, "source": "garmin"}
+    final_steps = {**partial_steps, "count": 8778}
+    existing = [partial_steps, partial_sleep]
+
+    imports, corrections = backfill_plan(
+        existing, [final_sleep, final_steps], converge_since="2026-10-26"
+    )
+    assert imports == []
+    assert corrections == [final_sleep, final_steps]
+    # Without a convergence window (plain backfill) only enrichment applies.
+    assert backfill_plan(existing, [final_sleep, final_steps]) == ([], [])
+    assert backfill_plan(
+        [*existing, final_sleep, final_steps],
+        [final_sleep, final_steps],
+        converge_since="2026-10-26",
+    ) == ([], [])

@@ -15,12 +15,20 @@ cached under ``<data home>/.garmin-tokens`` and auto-refresh on every sync, so
 ``sync`` pulls the last N days of sleep (hours/score/bedtime/wake + stage
 minutes), steps, HRV, resting HR, Body Battery, Training Readiness, all-day
 stress, and activities (with moving time / distance / avg HR / calories), maps
-them onto the same event shapes as the CSV importer, and appends through
-:func:`tools.log.import_events` — the shared idempotent dedup gate — so daily
-re-runs and overlap with manual logging are safe by construction. The all-day
-stress average is emitted as its OWN recovery event (not merged into the
-HRV/RHR one): the import gate's per-field recovery dedup then lets it land on
-historical days that already carry an HRV row, without touching dedup logic.
+them onto the same event shapes as the CSV importer, and appends new days
+through :func:`tools.log.import_events` — the shared idempotent dedup gate — so
+daily re-runs and overlap with manual logging are safe by construction. The
+all-day stress average is emitted as its OWN recovery event (not merged into
+the HRV/RHR one): the import gate's per-field recovery dedup then lets it land
+on historical days that already carry an HRV row, without touching dedup logic.
+
+Every fetched day also *converges*: a run before the user woke or the watch
+uploaded the night sees partial values (Body Battery peak, resting HR) or none
+yet (HRV, Training Readiness, sleep), and the import gate would freeze that
+first copy forever. So when a garmin-sourced recovery metric or sleep/steps
+field differs from the logged one (or is missing), ``sync`` appends a same-``ts``
+correction — the same machinery as ``backfill`` below. Re-runs with no change
+append nothing.
 
 ``backfill --since YYYY-MM-DD`` retro-fits history after a schema extension:
 days with no event at all are imported as usual, while existing
@@ -83,6 +91,8 @@ WORKOUT_ENRICH_FIELDS = (
     "kcal",
 )
 SLEEP_ENRICH_FIELDS = ("deep_min", "rem_min", "light_min", "awake_min")
+
+_NON_DATA_KEYS = frozenset({"type", "ts", "source", "notes"})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -266,8 +276,9 @@ def steps_events(
     ``before`` (ISO date) excludes that day and later — the sync passes today,
     because today's count is still accumulating and importing the partial
     value would let the ``(type, date)`` dedup block the real total forever.
-    Steps is the only synced metric that grows all day; sleep/HRV/RHR/Body
-    Battery/readiness are complete by the morning run.
+    Night metrics (sleep/HRV/RHR/Body Battery/readiness) are NOT reliably
+    complete by the morning run either — they finalize after wake-up and
+    upload; ``sync`` handles that by converging recent days, not by skipping.
     """
     events: list[dict[str, Any]] = []
     for row in daily_steps or []:
@@ -341,53 +352,123 @@ def workout_events(
 
 
 def backfill_plan(
-    existing: Sequence[Mapping[str, Any]], fresh: Sequence[Mapping[str, Any]]
+    existing: Sequence[Mapping[str, Any]],
+    fresh: Sequence[Mapping[str, Any]],
+    *,
+    converge_since: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split freshly built events into ``(imports, corrections)`` — pure.
 
     - **imports**: nothing logged yet for the event's dedup identity (exact
-      ``ts`` for workouts, day for sleep) — routed through the normal
-      :func:`import_events` gate. Recovery events always go here: the
-      per-field dedup already handles them.
-    - **corrections**: a garmin-sourced event exists at the same ``ts`` but
-      lacks one of the newer enrichment fields the fresh copy carries. The
-      correction is the existing event merged with the fresh one (nothing is
-      lost), appended as a new line; aggregation treats the last same-(type,
-      ts) event as superseding. Manually logged events are never touched.
+      ``ts`` for workouts, day for sleep/steps, any of its metrics on the day
+      for recovery) — routed through the normal :func:`import_events` gate.
+    - **corrections**, appended as new same-``ts`` lines that readers treat as
+      superseding (``tools.report._supersede_corrections``):
+
+      - *enrichment* (any day): a garmin workout/sleep lacks one of the newer
+        fields the fresh copy carries;
+      - *convergence* (days ``>= converge_since``; off when ``None``): a
+        garmin sleep/steps field or garmin recovery metric differs from the
+        fresh value, or the day has no value for it yet.
+
+      Workout/sleep/steps corrections are the logged event merged with the
+      fresh one (nothing lost). A recovery correction carries only the
+      changed/missing metrics: several recovery rows share the noon ``ts``
+      and are superseded per metric.
+
+    Manually logged events, and metrics a manual event already holds for the
+    day, are never touched. Recovery outside the convergence window always
+    goes to the import gate (its per-field dedup).
 
     Idempotent by construction: once a correction landed, the latest logged
-    copy carries the fields and the same plan yields nothing.
+    copy matches the fresh one and the same plan yields nothing.
     """
     workout_by_ts: dict[str, Mapping[str, Any]] = {}
-    sleep_by_day: dict[str, Mapping[str, Any]] = {}
+    daily_by_day: dict[tuple[str, str], Mapping[str, Any]] = {}
+    garmin_recovery_by_ts: dict[str, dict[str, Any]] = {}
+    recovery_metrics_by_day: dict[str, set[str]] = {}
     for ev in existing:  # sorted oldest-first; later (corrected) copies win
         if ev["type"] == "workout":
             workout_by_ts[ev["ts"]] = ev
-        elif ev["type"] == "sleep":
-            sleep_by_day[ev["ts"][:10]] = ev
+        elif ev["type"] in ("sleep", "steps"):
+            daily_by_day[(ev["type"], ev["ts"][:10])] = ev
+        elif ev["type"] == "recovery":
+            metrics = _data_fields(ev)
+            recovery_metrics_by_day.setdefault(ev["ts"][:10], set()).update(metrics)
+            if ev.get("source") == SOURCE:
+                garmin_recovery_by_ts.setdefault(ev["ts"], {}).update(metrics)
 
     imports: list[dict[str, Any]] = []
     corrections: list[dict[str, Any]] = []
     for ev in fresh:
+        day = ev["ts"][:10]
+        converge = converge_since is not None and day >= converge_since
+        if ev["type"] == "recovery":
+            on_day = recovery_metrics_by_day.get(day, set())
+            fresh_metrics = _data_fields(ev)
+            if not converge or on_day.isdisjoint(fresh_metrics):
+                imports.append(dict(ev))
+                continue
+            logged_metrics = garmin_recovery_by_ts.get(ev["ts"], {})
+            delta = {
+                metric: value
+                for metric, value in fresh_metrics.items()
+                if (
+                    logged_metrics[metric] != value
+                    if metric in logged_metrics
+                    else metric not in on_day
+                )
+            }
+            if delta:
+                corrections.append(
+                    {"type": "recovery", "ts": ev["ts"], "source": SOURCE, **delta}
+                )
+            continue
         if ev["type"] == "workout":
             logged = workout_by_ts.get(ev["ts"])
             enrich_fields = WORKOUT_ENRICH_FIELDS
-        elif ev["type"] == "sleep":
-            logged = sleep_by_day.get(ev["ts"][:10])
-            enrich_fields = SLEEP_ENRICH_FIELDS
+            converge = False  # device activities upload complete
+        elif ev["type"] in ("sleep", "steps"):
+            logged = daily_by_day.get((ev["type"], day))
+            enrich_fields = SLEEP_ENRICH_FIELDS if ev["type"] == "sleep" else ()
         else:
-            imports.append(ev)
+            imports.append(dict(ev))
             continue
         if logged is None:
-            imports.append(ev)
+            imports.append(dict(ev))
         elif (
             logged.get("source") == SOURCE
             and logged["ts"] == ev["ts"]
-            and any(f in ev and f not in logged for f in enrich_fields)
+            and (
+                any(f in ev and f not in logged for f in enrich_fields)
+                or (
+                    converge
+                    and any(logged.get(f) != v for f, v in _data_fields(ev).items())
+                )
+            )
         ):
             corrections.append({**logged, **ev})
-        # else: manual entry or already enriched — leave it alone
+        # else: manual entry, already enriched, or unchanged — leave it alone
     return imports, corrections
+
+
+def apply_plan(
+    imports: Sequence[Mapping[str, Any]],
+    corrections: Sequence[Mapping[str, Any]],
+    *,
+    path: Path | None = None,
+) -> tuple[int, int]:
+    """Append a :func:`backfill_plan` result; return ``(imported, skipped)``.
+
+    Imports go through the shared :func:`import_events` dedup gate;
+    corrections are appended verbatim (the gate would skip them by design).
+    """
+    imported, skipped = import_events(
+        [validate_event(dict(ev)) for ev in imports], path=path
+    )
+    for ev in corrections:
+        append_event(validate_event(dict(ev)), path=path)
+    return imported, skipped
 
 
 # ---------------------------------------------------------------------------
@@ -471,15 +552,21 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         except SchemaError as exc:
             print(f"warning: dropping invalid event {ev!r}: {exc}", file=sys.stderr)
 
+    log = Path(args.log) if args.log else None
+    imports, corrections = backfill_plan(
+        read_events(path=log), valid, converge_since=start
+    )
+
     if args.dry_run:
-        for ev in valid:
-            print(json.dumps(ev, ensure_ascii=False))
-        print(f"dry run: {len(valid)} events built, nothing appended", file=sys.stderr)
+        _print_plan(imports, corrections)
         return 0
 
-    log = Path(args.log) if args.log else None
-    imported, skipped = import_events(valid, path=log)
-    print(f"synced {start}..{end}: imported {imported}, skipped {skipped}")
+    imported, skipped = apply_plan(imports, corrections, path=log)
+    unchanged = len(valid) - len(imports) - len(corrections) + skipped
+    print(
+        f"synced {start}..{end}: imported {imported}, "
+        f"corrected {len(corrections)}, unchanged {unchanged}"
+    )
     print(f"log: {resolve_log_path(log)}")
     return 0
 
@@ -539,22 +626,10 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
     imports, corrections = backfill_plan(read_events(path=log), valid)
 
     if args.dry_run:
-        for ev in imports:
-            print(json.dumps({"plan": "import", **ev}, ensure_ascii=False))
-        for ev in corrections:
-            print(json.dumps({"plan": "correct", **ev}, ensure_ascii=False))
-        print(
-            f"dry run: {len(imports)} imports, {len(corrections)} corrections, "
-            f"nothing appended",
-            file=sys.stderr,
-        )
+        _print_plan(imports, corrections)
         return 0
 
-    imported, skipped = import_events(
-        [validate_event(ev) for ev in imports], path=log
-    )
-    for ev in corrections:
-        append_event(validate_event(ev), path=log)
+    imported, skipped = apply_plan(imports, corrections, path=log)
     print(
         f"backfilled {args.since}..{today.isoformat()}: imported {imported}, "
         f"skipped {skipped}, corrected {len(corrections)}"
@@ -624,6 +699,20 @@ def _restore_client(args: argparse.Namespace) -> Any | None:
     return client
 
 
+def _print_plan(
+    imports: Sequence[Mapping[str, Any]], corrections: Sequence[Mapping[str, Any]]
+) -> None:
+    for ev in imports:
+        print(json.dumps({"plan": "import", **ev}, ensure_ascii=False))
+    for ev in corrections:
+        print(json.dumps({"plan": "correct", **ev}, ensure_ascii=False))
+    print(
+        f"dry run: {len(imports)} imports, {len(corrections)} corrections, "
+        f"nothing appended",
+        file=sys.stderr,
+    )
+
+
 def _fetch(call: Any, label: str) -> Any:
     """Run one API call; on any failure warn and return None (sync continues)."""
     try:
@@ -642,6 +731,11 @@ def _num(value: Any) -> float | None:
 def _int(value: Any) -> int | None:
     num = _num(value)
     return int(round(num)) if num is not None else None
+
+
+def _data_fields(event: Mapping[str, Any]) -> dict[str, Any]:
+    """An event's payload fields — what a correction compares and carries."""
+    return {k: v for k, v in event.items() if k not in _NON_DATA_KEYS}
 
 
 def _local_hhmm(ms_epoch: Any) -> str | None:

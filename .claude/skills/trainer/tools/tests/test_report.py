@@ -909,6 +909,34 @@ def test_summarize_week_same_day_recovery_field_groups_both_count() -> None:
     assert week.recovery.logged_days == 1  # one day, two field-groups
 
 
+def test_summarize_week_recovery_correction_supersedes_per_metric() -> None:
+    # A sync before wake-up logged partial rhr + no readiness; the converging
+    # correction carries only the changed/missing metrics at the same ts.
+    ts = f"{WEEK_START.isoformat()}T12:00:00"
+    events = [
+        new_event("recovery", ts=ts, hrv=54, rhr=52, body_battery=21, source="garmin"),
+        new_event("recovery", ts=ts, stress_avg=25, source="garmin"),
+        new_event("recovery", ts=ts, rhr=48, readiness=60, source="garmin"),
+    ]
+    week = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert week.recovery.avg_rhr == 48.0  # not (52 + 48) / 2
+    assert week.recovery.avg_hrv == 54.0  # untouched metric survives
+    assert week.recovery.avg_stress_avg == 25.0
+    assert week.recovery.latest_readiness == 60
+    assert week.recovery.logged_days == 1
+
+
+def test_summarize_week_steps_correction_supersedes() -> None:
+    ts = f"{WEEK_START.isoformat()}T12:00:00"
+    events = [
+        new_event("steps", ts=ts, count=7095, source="garmin"),
+        new_event("steps", ts=ts, count=8778, source="garmin"),
+    ]
+    week = summarize_week(events, week_start=WEEK_START, today=TODAY)
+    assert week.steps.total_steps == 8778
+    assert week.steps.logged_days == 1
+
+
 # ---------------------------------------------------------------------------
 # New weekly aggregates: active minutes, sleep score/bedtime, hrv/rhr/stress
 # ---------------------------------------------------------------------------

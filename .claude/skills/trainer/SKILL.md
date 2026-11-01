@@ -124,7 +124,11 @@ tools/garmin_sync.py sync [--days N]` pulls sleep (incl. stage minutes)/steps/
 HRV/RHR/Body Battery/Training Readiness/all-day stress/activities (incl. moving
 time, distance, avg HR, calories) straight from Garmin Connect (unofficial API;
 one-time interactive `login` first, tokens cached under `<data home>/
-.garmin-tokens`). Same dedup gate as the CSV import — re-runs are no-ops. If a
+.garmin-tokens`). Same dedup gate as the CSV import, plus convergence: every
+sync re-checks the window it fetched and appends a same-`ts` correction when
+Garmin's final night values differ from what an early sync logged (Body
+Battery, RHR, HRV, readiness, sleep, yesterday's steps/stress); a re-run with
+no change appends nothing. Runs 09:30 and 13:30. If a
 daily job is scheduled (launchd/cron), the log grows on its own: check
 `log list --since ...` before assuming data is missing, and treat sync failures
 (see `<data home>/garmin/sync.log`) as "fall back to CSV import", not as a
@@ -132,7 +136,8 @@ reason to hand-transcribe. After a schema extension, `garmin_sync.py backfill
 --since YYYY-MM-DD [--activities-since YYYY-MM-DD]` retro-fits history:
 missing days import normally; existing garmin events lacking the new fields get
 a same-`ts` **correction** appended (the log stays append-only; report
-aggregation reads the last same-`(type, ts)` workout/sleep event as the truth).
+aggregation reads the last same-`(type, ts)` workout/sleep/steps event as the
+truth, and the last value per metric for recovery).
 
 ### `cli.py metrics` — all the numbers (Mifflin-St Jeor, EMA, rate, projection)
 Reads `~/.trainer/log.jsonl` + `profile.md` + `goals.md`. Subcommands:
@@ -183,6 +188,50 @@ steps/nutrition + today's flags). The daily job refreshes it after the Garmin
 sync; run it manually after any bulk data change (import, backfill, plan/goal
 edit) so what the user sees stays current. If the user asks to "обновить
 график/дашборд", this command is the whole answer.
+
+### Activity debrief — full analysis, unprompted
+After a race, long run, test or any notable session, pull everything Garmin has
+before answering (via `garminconnect`, tokens in `<data home>/.garmin-tokens`):
+per-km pace/HR/cadence/elevation, running dynamics per lap (ground contact,
+vertical oscillation/ratio, stride, GCT balance), HR drift at steady pace, power,
+weather, respiration, training effect + label + load, and what Garmin
+recomputed afterwards (VO2max, race predictions, lactate-threshold detection,
+training-load balance, time in HR zones). Turn it into insights with training
+consequences, then log the key numbers as a `note`. The user expects this
+without asking.
+
+### Workout sheet — the default way to hand over a gym session
+Whenever you prescribe a concrete session (gym, playground, rehab block), give
+it as the **phone workout sheet**, not as a chat list to copy: one stable
+claude.ai Artifact the user keeps open in the gym, with set chips, weight /
+reps / pain fields per exercise and the technique guide below. What the user
+enters is saved to the artifact's database, so you read it back instead of
+asking for a report.
+
+1. Write `~/.trainer/sessions/<YYYY-MM-DD>-<slug>.json` (shape in the
+   `tools/workout_page.py` docstring; copy the previous session file as a
+   starting point). Every item names its target in `target`, links a `guide`
+   entry with full technique cues, and asks for what you need back (picked
+   weight, reps, pain via `"kind": "pain"`; L/R tests via `ratio`).
+2. `python3 tools/cli.py workout-page ~/.trainer/sessions/<file>.json` — it
+   validates the session and writes `~/.trainer/workout_page.html`.
+3. Publish that file with the Artifact tool **to the URL stored in
+   `profile.md` (`Workout page URL`)**, so the user's bookmark stays the same.
+   The `db` capability is already declared there; omit `capabilities`. Only if
+   no URL is stored: first publish with `capabilities: {"db": {}}` and save the
+   URL to `profile.md`.
+4. After the workout, read it back with ArtifactData `get`, collection
+   `sessions`, doc id = the session `id`. Body: `ex.<item id>.sets` (bools per
+   set chip), `ex.<item id>.f.<field key>` (strings the user typed), `notes`.
+   Log the workout from it (`cli.py log add workout`), then answer.
+
+**Week plan page** — same tool, second stable Artifact (`Week page URL` in
+`profile.md`, `pageTitle` "План недели"): blocks are days, items are the day's
+tasks (`"sets": 1` + `setLabel`, or N chips for a checklist), each day starts
+with an "Утро" item holding the morning weight and a "Лёг до 00:00" chip.
+Session id `week-<monday date>`; render with `--out ~/.trainer/week_page.html`
+and publish to that URL whenever the week plan changes. Read it back the same
+way and log every weight / finished task you find there.
 
 ---
 

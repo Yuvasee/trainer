@@ -1,0 +1,302 @@
+<title>__TITLE__</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap">
+<style>
+/* Layout: one narrow column, a logbook card per exercise with tappable set chips; the how-to guide sits below. */
+:root {
+  --bg: #eef0ec;
+  --surface: #ffffff;
+  --ink: #1b221f;
+  --muted: #5d6a64;
+  --line: #d5dbd6;
+  --accent: #1c6b58;
+  --accent-ink: #ffffff;
+  --accent-soft: #dcebe5;
+  --bad: #a3322a;
+  --font-display: "Barlow Condensed", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --font-body: "IBM Plex Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #121715; --surface: #1b2220; --ink: #e7ece9; --muted: #9aa8a1; --line: #2d3733;
+    --accent: #5cc4a6; --accent-ink: #0d1412; --accent-soft: #1d3530; --bad: #f08a80; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #121715; --surface: #1b2220; --ink: #e7ece9; --muted: #9aa8a1; --line: #2d3733;
+  --accent: #5cc4a6; --accent-ink: #0d1412; --accent-soft: #1d3530; --bad: #f08a80; color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 16px; line-height: 1.45;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 20px 48px;
+}
+.wrap { max-width: 640px; margin: 0 auto; display: grid; gap: 28px; }
+header { display: grid; gap: 6px; }
+.eyebrow { font-family: var(--font-mono); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+h1 { font-family: var(--font-display); font-weight: 700; font-size: 44px; line-height: 1; margin: 0; text-wrap: balance; letter-spacing: .01em; }
+h2 { font-family: var(--font-display); font-weight: 700; font-size: 28px; line-height: 1.05; margin: 0; text-wrap: balance; }
+h3 { font-family: var(--font-display); font-weight: 600; font-size: 22px; line-height: 1.1; margin: 0; }
+.lede { color: var(--muted); margin: 0; }
+.bar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; font-size: 14px; }
+.progress { flex: 1 1 160px; height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
+.progress > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .25s; }
+.save { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+.save[data-s="err"] { color: var(--bad); }
+section { display: grid; gap: 12px; }
+.list { display: grid; gap: 12px; }
+.block-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.block-head p { margin: 0; color: var(--muted); font-size: 14px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: grid; gap: 10px; }
+.card.done { border-color: var(--accent); }
+.row1 { display: flex; gap: 10px; align-items: flex-start; }
+.num { font-family: var(--font-display); font-weight: 700; font-size: 22px; color: var(--muted); min-width: 1.4em; line-height: 1.1; }
+.title { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.title strong { font-weight: 600; }
+.target { font-family: var(--font-mono); font-size: 13px; color: var(--accent); }
+.title a { font-size: 13px; color: var(--muted); }
+.sets { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  font: 600 15px/1 var(--font-body); min-width: 64px; min-height: 44px; padding: 0 12px; border-radius: 22px;
+  border: 1.5px solid var(--line); background: transparent; color: var(--ink); cursor: pointer;
+}
+.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.chip:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.fields .wide { grid-column: 1 / -1; }
+label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+input, textarea, select {
+  font: 16px var(--font-body); color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 10px; width: 100%; min-width: 0;
+}
+input[readonly] { background: var(--accent-soft); border-color: transparent; }
+textarea { min-height: 70px; resize: vertical; }
+.guide { display: grid; gap: 22px; }
+.guide article { display: grid; gap: 8px; scroll-margin-top: 16px; }
+.guide article.rule { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+.guide p, .guide li { max-width: 65ch; }
+.guide p { margin: 0; }
+.guide ol, .guide ul { margin: 0; padding-left: 1.3em; display: grid; gap: 4px; }
+.warn { color: var(--bad); }
+.tag { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+hr { border: 0; border-top: 1px solid var(--line); margin: 0; }
+@media (prefers-reduced-motion: reduce) { .progress > i { transition: none; } }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="eyebrow" id="eyebrow"></div>
+    <h1 id="heading">Тренировка</h1>
+    <p class="lede" id="lede"></p>
+    <div class="bar">
+      <div class="progress" aria-hidden="true"><i id="prog"></i></div>
+      <span id="count" class="tag"></span>
+      <span id="save" class="save">Загрузка…</span>
+    </div>
+  </header>
+
+  <div id="blocks" class="list" style="gap:28px"></div>
+
+  <section aria-labelledby="h-notes">
+    <h2 id="h-notes">Заметки</h2>
+    <label><span id="notes-prompt">Как прошло, что было тяжело или легко</span><textarea id="notes"></textarea></label>
+  </section>
+
+  <hr>
+
+  <section class="guide" aria-labelledby="h-guide" id="guide-wrap">
+    <h2 id="h-guide">Как делать</h2>
+  </section>
+</div>
+
+<script id="session" type="application/json">__SESSION__</script>
+<script>
+const SESSION = JSON.parse(document.getElementById("session").textContent);
+const DOC_PATH = "sessions/" + SESSION.id;
+const LOCAL_KEY = "workout-" + SESSION.id;
+const DEFAULT_FIELDS = item => [
+  ...(item.weight === false ? [] : [{ key: "kg", label: item.weightLabel || "Вес, кг", kind: "decimal", placeholder: item.kg || "—" }]),
+  { key: "reps", label: "Повторы по подходам", kind: "text", placeholder: item.repsPlaceholder || "10, 10, 9", wide: item.weight === false },
+  { key: "note", label: "Заметка", kind: "text", placeholder: "боль, ощущения", wide: true },
+];
+const PAIN = ["", "0", "1", "2", "3", "4", "5+"];
+
+let state = { ex: {}, notes: "" };
+let ref = null, dirty = false, writing = false, timer = null;
+
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+function rich(s) { return esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>"); }
+function exState(id) {
+  const s = state.ex[id] || (state.ex[id] = {});
+  s.sets = s.sets || []; s.f = s.f || {};
+  return s;
+}
+
+function buildPage() {
+  document.getElementById("eyebrow").textContent = SESSION.eyebrow || "";
+  document.getElementById("heading").textContent = SESSION.title || "Тренировка";
+  document.getElementById("lede").textContent = SESSION.lede || "";
+  if (SESSION.notesPrompt) document.getElementById("notes-prompt").textContent = SESSION.notesPrompt;
+  if (SESSION.guideHeading) document.getElementById("h-guide").textContent = SESSION.guideHeading;
+
+  const blocks = document.getElementById("blocks");
+  let n = 0;
+  SESSION.blocks.forEach((block, bi) => {
+    const sec = document.createElement("section");
+    sec.setAttribute("aria-labelledby", "h-b" + bi);
+    sec.innerHTML = `<div class="block-head"><h2 id="h-b${bi}"></h2><p></p></div><div class="list"></div>`;
+    sec.querySelector("h2").textContent = block.heading;
+    sec.querySelector("p").textContent = block.note || "";
+    const list = sec.querySelector(".list");
+    block.items.forEach(item => {
+      n++;
+      const card = document.createElement("div");
+      card.className = "card";
+      const fields = item.fields || DEFAULT_FIELDS(item);
+      card.innerHTML = `
+        <div class="row1"><span class="num">${n}</span>
+          <div class="title"><strong></strong><span class="target"></span>${item.guide ? `<a href="#${esc(item.guide)}">${esc(SESSION.guideLink || "Как делать")}</a>` : ""}</div>
+        </div>
+        ${item.sets ? `<div class="sets" data-ex="${esc(item.id)}" data-n="${item.sets}" data-label="${esc(item.setLabel || "")}"></div>` : ""}
+        <div class="fields">${fields.map(f => fieldHtml(item.id, f)).join("")}${item.ratio ? `<label>${esc(item.ratio.label)}<input id="ratio-${esc(item.id)}" readonly tabindex="-1" placeholder="—"></label>` : ""}</div>`;
+      card.querySelector("strong").textContent = item.name;
+      card.querySelector(".target").textContent = item.target || "";
+      list.appendChild(card);
+    });
+    blocks.appendChild(sec);
+  });
+
+  const guide = document.getElementById("guide-wrap");
+  (SESSION.guide || []).forEach(g => {
+    const a = document.createElement("article");
+    a.id = g.id; if (g.kind === "rule") a.className = "rule";
+    a.innerHTML = `<h3></h3>`
+      + (g.tag ? `<p class="tag">${rich(g.tag)}</p>` : "")
+      + (g.text || []).map(p => `<p>${rich(p)}</p>`).join("")
+      + (g.steps ? `<ol>${g.steps.map(s => `<li>${rich(s)}</li>`).join("")}</ol>` : "")
+      + (g.bullets ? `<ul>${g.bullets.map(s => `<li>${rich(s)}</li>`).join("")}</ul>` : "")
+      + (g.warn ? `<p class="warn">${rich(g.warn)}</p>` : "")
+      + (g.after || []).map(p => `<p>${rich(p)}</p>`).join("");
+    a.querySelector("h3").textContent = g.title;
+    guide.appendChild(a);
+  });
+}
+
+function fieldHtml(exId, f) {
+  const id = `f-${exId}-${f.key}`;
+  const cls = f.wide ? ' class="wide"' : "";
+  if (f.kind === "pain") {
+    return `<label${cls}>${esc(f.label)}<select id="${esc(id)}" data-ex="${esc(exId)}" data-key="${esc(f.key)}">${PAIN.map(p => `<option value="${p}">${p || "—"}</option>`).join("")}</select></label>`;
+  }
+  const mode = f.kind === "decimal" ? ' inputmode="decimal"' : f.kind === "numeric" ? ' inputmode="numeric"' : "";
+  return `<label${cls}>${esc(f.label)}<input id="${esc(id)}" data-ex="${esc(exId)}" data-key="${esc(f.key)}"${mode} placeholder="${esc(f.placeholder || "")}"></label>`;
+}
+
+function buildChips() {
+  document.querySelectorAll(".sets").forEach(box => {
+    const id = box.dataset.ex, n = +box.dataset.n;
+    for (let k = 0; k < n; k++) {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "chip"; b.id = `chip-${id}-${k}`;
+      b.textContent = box.dataset.label || `${SESSION.setWord || "Подход"} ${k + 1}`;
+      b.setAttribute("aria-pressed", "false");
+      b.addEventListener("click", () => { const s = exState(id); s.sets[k] = !s.sets[k]; render(); queueSave(); });
+      box.appendChild(b);
+    }
+  });
+}
+
+function bindInputs() {
+  document.querySelectorAll("[data-key]").forEach(el => {
+    el.addEventListener(el.tagName === "SELECT" ? "change" : "input", () => {
+      exState(el.dataset.ex).f[el.dataset.key] = el.value; render(); queueSave();
+    });
+  });
+  const notes = document.getElementById("notes");
+  notes.addEventListener("input", () => { state.notes = notes.value; queueSave(); });
+}
+
+function setVal(el, v) { if (el && document.activeElement !== el && el.value !== (v ?? "")) el.value = v ?? ""; }
+
+function render() {
+  let total = 0, done = 0;
+  document.querySelectorAll(".sets").forEach(box => {
+    const s = exState(box.dataset.ex), n = +box.dataset.n;
+    let all = true;
+    for (let k = 0; k < n; k++) {
+      const on = !!s.sets[k];
+      document.getElementById(`chip-${box.dataset.ex}-${k}`).setAttribute("aria-pressed", on ? "true" : "false");
+      total++; if (on) done++; else all = false;
+    }
+    box.closest(".card").classList.toggle("done", all);
+  });
+  document.getElementById("prog").style.width = total ? (100 * done / total) + "%" : "0";
+  document.getElementById("count").textContent = `${done} из ${total} ${SESSION.countLabel || "подходов"}`;
+  document.getElementById("count").hidden = total === 0;
+  document.querySelector(".progress").hidden = total === 0;
+  document.querySelectorAll("[data-key]").forEach(el => setVal(el, exState(el.dataset.ex).f[el.dataset.key]));
+  setVal(document.getElementById("notes"), state.notes);
+  SESSION.blocks.forEach(b => b.items.forEach(item => {
+    if (!item.ratio) return;
+    const f = exState(item.id).f, [num, den] = item.ratio.of;
+    const a = parseFloat(f[num]), d = parseFloat(f[den]);
+    document.getElementById("ratio-" + item.id).value = d > 0 && a >= 0 ? Math.round(100 * a / d) + "%" : "";
+  }));
+}
+
+function setSave(text, s) { const el = document.getElementById("save"); el.textContent = text; el.dataset.s = s || ""; }
+function saveLocal() { try { localStorage.setItem(LOCAL_KEY, JSON.stringify(state)); } catch (e) {} }
+function loadLocal() { try { const v = localStorage.getItem(LOCAL_KEY); if (v) state = Object.assign(state, JSON.parse(v)); } catch (e) {} }
+function hasContent() {
+  return !!state.notes || Object.values(state.ex).some(s => (s.sets || []).some(Boolean) || Object.values(s.f || {}).some(Boolean));
+}
+
+function queueSave() {
+  saveLocal();
+  dirty = true;
+  if (!ref) { setSave("Сохранено только на этом телефоне"); return; }
+  setSave("Сохраняю…");
+  clearTimeout(timer); timer = setTimeout(flush, 700);
+}
+
+async function flush() {
+  if (writing || !dirty || !ref) return;
+  writing = true; dirty = false;
+  try {
+    await ref.set({ ...JSON.parse(JSON.stringify(state)), updatedAt: new Date().toISOString() });
+    setSave(dirty ? "Сохраняю…" : "Сохранено");
+  } catch (e) {
+    dirty = true;
+    setSave(e && e.code === "quota_exceeded" ? "Хранилище заполнено, данные только на телефоне" : "Не сохранилось, данные остались на телефоне", "err");
+  } finally {
+    writing = false;
+    if (dirty) { clearTimeout(timer); timer = setTimeout(flush, 1500); }
+  }
+}
+
+buildPage(); buildChips(); bindInputs(); loadLocal(); render();
+setSave("Сохранено только на этом телефоне");
+
+(async () => {
+  const db = await (window.claude?.use ? window.claude.use("db") : Promise.resolve(null));
+  if (!db) return;
+  ref = db.doc(DOC_PATH);
+  let first = true;
+  ref.onSnapshot(snap => {
+    if (snap.metadata.hasPendingWrites || dirty || writing) return;
+    if (snap.exists) {
+      const d = snap.data();
+      state = { ex: JSON.parse(JSON.stringify(d.ex || {})), notes: d.notes || "" };
+      saveLocal(); render();
+      setSave("Сохранено");
+    } else if (first) {
+      if (hasContent()) queueSave(); else setSave("Готово к записи");
+    }
+    first = false;
+  }, () => setSave("Нет связи, данные только на телефоне", "err"));
+})();
+</script>

@@ -12,6 +12,7 @@ Subcommands:
   cli.py metrics ...   -> tools.metrics.main
   cli.py report ...    -> tools.report.main
   cli.py dashboard ... -> tools.dashboard.main (static HTML dashboard)
+  cli.py workout-page ... -> tools.workout_page.main (phone workout sheet)
   cli.py init          -> create ~/.trainer and seed missing files from templates/
 """
 
@@ -31,6 +32,7 @@ import tools.dashboard as dashboard_tool  # noqa: E402
 import tools.log as log_tool  # noqa: E402
 import tools.metrics as metrics_tool  # noqa: E402
 import tools.report as report_tool  # noqa: E402
+import tools.workout_page as workout_page_tool  # noqa: E402
 from tools.paths import (  # noqa: E402
     LOG_FILENAME,
     ensure_home,
@@ -44,11 +46,12 @@ from tools.paths import (  # noqa: E402
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
 
 USAGE = (
-    "usage: cli.py <log|metrics|report|dashboard|init> ...\n"
+    "usage: cli.py <log|metrics|report|dashboard|workout-page|init> ...\n"
     "  log ...       append/query the event log\n"
     "  metrics ...   targets/trend/rate/projection/report\n"
     "  report ...    rollup/nudge/today\n"
     "  dashboard ... generate the local HTML dashboard\n"
+    "  workout-page SESSION.json  render the phone workout sheet\n"
     "  init          create ~/.trainer and seed missing files from templates"
 )
 
@@ -68,6 +71,8 @@ def main(argv: list[str] | None = None) -> int:
         return report_tool.main(rest)
     if command == "dashboard":
         return dashboard_tool.main(rest)
+    if command == "workout-page":
+        return workout_page_tool.main(rest)
     if command == "init":
         return _cmd_init()
     print(f"error: unknown command {command!r}\n{USAGE}", file=sys.stderr)

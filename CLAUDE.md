@@ -115,11 +115,19 @@ back programmatically. Full call signatures in SKILL.md.
   needs `garminconnect` via `uv run --with garminconnect`) syncs the same data +
   HRV/RHR/Body Battery/Training Readiness/all-day stress + activity moving
   time/distance/avg HR/calories straight from the unofficial Connect API
-  through the same dedup gate; one-time `login`, then headless daily `sync`
-  (launchd, with retry-backoff around flaky wake-up DNS). `backfill --since`
-  retro-fits history after schema extensions by appending same-`ts` correction
-  events for garmin-sourced workout/sleep rows (report aggregation reads the
-  last same-`(type, ts)` copy as the truth — the log stays append-only).
+  through the same dedup gate; one-time `login`, then headless `sync`
+  (launchd 09:30 + 13:30, with retry-backoff around flaky wake-up DNS). Each
+  `sync` re-fetches its `--days` window (default 7) and *converges* it: a run
+  before wake-up/watch upload logs partial or missing night values (Body
+  Battery, RHR, HRV, readiness, sleep, yesterday's steps/stress), so a
+  garmin-sourced recovery metric or sleep/steps field that now differs or is
+  missing gets a same-`ts` correction appended (re-runs with no change append
+  nothing; manual entries are never touched). `backfill --since` retro-fits
+  history after schema extensions by appending same-`ts` enrichment
+  corrections for garmin-sourced workout/sleep rows. Report aggregation
+  (`_supersede_corrections`) reads the last same-`(type, ts)` copy as the
+  truth for workout/sleep/steps and the last value per metric for recovery —
+  the log stays append-only.
 - `cli.py metrics` — `targets` / `trend` / `rate` / `projection` /
   `tdee-observed` / `report` (Mifflin-St Jeor BMR/TDEE, goal calories+macros, EMA
   trend, rate-safety verdict, time-to-goal, and an **adaptive** TDEE from real
@@ -136,6 +144,11 @@ back programmatically. Full call signatures in SKILL.md.
   page's JS only draws. Template: `tools/dashboard_template.html`. The daily
   launchd job regenerates it after the Garmin sync — "refresh" = reload the
   file.
+- `cli.py workout-page SESSION.json` — render the phone workout sheet
+  (`~/.trainer/workout_page.html`) from `~/.trainer/sessions/<id>.json`; the agent
+  publishes it to the stable Artifact URL in `profile.md` (`Workout page URL`)
+  with the `db` capability and reads the user's entries back from
+  `sessions/<id>`. Template: `tools/workout_page_template.html`. Flow in SKILL.md.
 
 `routines/daily_nudge.md` defines the stubbed proactive routine (review data →
 run metrics/report → write `today.md`); no external delivery in the MVP.
@@ -161,6 +174,7 @@ programming advice. Recovery signals override training load. See SKILL.md
 
 - When a parser is written against a data format you haven't seen, treat it as non-working until verified against a real sample — synthetic fixtures only validate your assumptions, not reality.
 - When importing metrics into a day-deduped append-only store, never import the current day's value for metrics that accumulate all day (e.g. step counts) — the partial value permanently blocks the complete one.
+- When device data for a day is finalized only after an event you can't observe (wake-up, watch upload), "already logged" dedup freezes whatever partial value the first sync saw — re-fetch a trailing window and append corrections when values differ, instead of trusting presence.
 - When the same real-world event can be logged both manually and by a device, timestamps will differ and exact-match dedup cannot pair them — pin an explicit source-handover date instead of trying to detect duplicates.
 - When exporting from report/analytics UIs, the export reflects the current zoom level — long ranges yield aggregates, not raw rows; check row granularity before parsing.
 - When a command needs interactive stdin (login prompts, getpass, MFA), run it in a real terminal — non-interactive passthroughs (Claude Code `!`, CI, launchd) raise EOFError; guard such tools with an isatty check and a friendly message.

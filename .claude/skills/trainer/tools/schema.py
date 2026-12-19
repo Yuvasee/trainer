@@ -214,6 +214,12 @@ def new_event(etype: EventType, ts: str | None = None, **fields: Any) -> Event:
     return validate_event(payload)
 
 
+def event_field_names(etype: EventType) -> tuple[str, ...]:
+    """Payload fields of ``etype`` (required first), without ``ts``/``type``."""
+    spec = _FIELD_SPECS[etype]
+    return (*spec.required, *spec.optional)
+
+
 def normalize_kind(raw: str) -> tuple[str, bool]:
     """Fold a workout ``kind`` to its canonical form.
 

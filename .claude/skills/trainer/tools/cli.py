@@ -13,6 +13,7 @@ Subcommands:
   cli.py report ...    -> tools.report.main
   cli.py dashboard ... -> tools.dashboard.main (static HTML dashboard)
   cli.py workout-page ... -> tools.workout_page.main (phone workout sheet)
+  cli.py db ...        -> tools.log_index.main (SQL over the log via SQLite index)
   cli.py init          -> create ~/.trainer and seed missing files from templates/
 """
 
@@ -30,6 +31,7 @@ import shutil  # noqa: E402
 
 import tools.dashboard as dashboard_tool  # noqa: E402
 import tools.log as log_tool  # noqa: E402
+import tools.log_index as log_index_tool  # noqa: E402
 import tools.metrics as metrics_tool  # noqa: E402
 import tools.report as report_tool  # noqa: E402
 import tools.workout_page as workout_page_tool  # noqa: E402
@@ -46,8 +48,9 @@ from tools.paths import (  # noqa: E402
 TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
 
 USAGE = (
-    "usage: cli.py <log|metrics|report|dashboard|workout-page|init> ...\n"
+    "usage: cli.py <log|db|metrics|report|dashboard|workout-page|init> ...\n"
     "  log ...       append/query the event log\n"
+    "  db ...        SQL over the log: query SQL | schema | info | reindex\n"
     "  metrics ...   targets/trend/rate/projection/report\n"
     "  report ...    rollup/nudge/today\n"
     "  dashboard ... generate the local HTML dashboard\n"
@@ -65,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     command, rest = args[0], args[1:]
     if command == "log":
         return log_tool.main(rest)
+    if command == "db":
+        return log_index_tool.main(rest)
     if command == "metrics":
         return metrics_tool.main(rest)
     if command == "report":

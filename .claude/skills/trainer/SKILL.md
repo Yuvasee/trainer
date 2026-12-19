@@ -63,7 +63,7 @@ dispatcher fixes up `sys.path` itself, so it works from any cwd. All user data
 lives under `~/.trainer/` (override `$TRAINER_HOME`); run `python3 tools/cli.py
 init` once to create it from the bundled templates.
 
-Form: `python3 tools/cli.py <log|metrics|report|init> ...`. Path/override flags
+Form: `python3 tools/cli.py <log|db|metrics|report|init> ...`. Path/override flags
 are **parent args** — they come **before** the subcommand. For `log` use `--log`
 (or `--path`); for `metrics`/`report` use `--log/--profile/--goals` (or
 `$TRAINER_LOG_PATH` for the log specifically). Add `--json` to `metrics`/`report`
@@ -138,6 +138,36 @@ missing days import normally; existing garmin events lacking the new fields get
 a same-`ts` **correction** appended (the log stays append-only; report
 aggregation reads the last same-`(type, ts)` workout/sleep/steps event as the
 truth, and the last value per metric for recovery).
+
+### `cli.py db` — SQL over the log (read-only)
+**Use this instead of `log list` or reading `log.jsonl`** whenever you need to look
+at history: a run series, a sleep/HRV trend, best sets, "when did X last happen".
+It is a SQLite index built from `log.jsonl`. The log stays the only source of
+truth. Every `db` command first indexes any new log lines (a sync takes
+milliseconds; the index is rebuilt in full if the log was ever changed in
+place). The index sits in `<data home>/log_index.db`. It is derived data: it is
+not in git, and it is safe to delete.
+```
+python3 tools/cli.py db [--log FILE] [--json] query "SELECT ..."
+python3 tools/cli.py db schema    # tables and views with their columns
+python3 tools/cli.py db info      # counts per type, period, bad lines
+python3 tools/cli.py db reindex   # rebuild from scratch
+```
+- One view per event type: `weight`, `workout`, `meal`, `sleep`, `steps`,
+  `recovery`, `adherence`, `note`. Each view's columns are that type's fields,
+  plus `line`, `ts` and `day` (`YYYY-MM-DD`).
+- Corrections are already resolved:
+  - `workout`/`sleep`/`steps` keep the last copy per `ts`.
+  - `recovery` gives one row per `ts`, with the last value of each metric. For
+    the metric-level rows, use `recovery_metric`.
+  - These are the same rules as report aggregation.
+- `events` holds every valid line. `body` is the raw JSON (use `json_extract`), and
+  `line` is the line number in the file. Use `events` when you need the
+  superseded copies too. Bad lines go to `bad_lines`.
+- The connection is read-only. Writes still go only through `cli.py log`.
+
+Example: `db query "SELECT day, moving_min, distance_km, avg_hr FROM workout WHERE
+kind='run' ORDER BY ts DESC LIMIT 10"`.
 
 ### `cli.py metrics` — all the numbers (Mifflin-St Jeor, EMA, rate, projection)
 Reads `~/.trainer/log.jsonl` + `profile.md` + `goals.md`. Subcommands:

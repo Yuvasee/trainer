@@ -224,6 +224,11 @@ asking for a report.
    `sessions`, doc id = the session `id`. Body: `ex.<item id>.sets` (bools per
    set chip), `ex.<item id>.f.<field key>` (strings the user typed), `notes`.
    Log the workout from it (`cli.py log add workout`), then answer.
+   **Accounts:** artifacts and their db are per claude.ai account; a page made on
+   another account can't be read even via a public link. `profile.md` lists the
+   page URL per account — `Artifact list` shows which account is active. When the
+   entries are on the other account, ask the user to tap **«Скопировать
+   результаты»** on the page and paste the text into chat.
 
 **Week plan page** — same tool, second stable Artifact (`Week page URL` in
 `profile.md`, `pageTitle` "План недели"): blocks are days, items are the day's

@@ -84,6 +84,8 @@ textarea { min-height: 70px; resize: vertical; }
 .warn { color: var(--bad); }
 .tag { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
 hr { border: 0; border-top: 1px solid var(--line); margin: 0; }
+.copyrow { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+#copy-text { min-height: 160px; font: 13px var(--font-mono); }
 @media (prefers-reduced-motion: reduce) { .progress > i { transition: none; } }
 </style>
 
@@ -104,6 +106,8 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 0; }
   <section aria-labelledby="h-notes">
     <h2 id="h-notes">Заметки</h2>
     <label><span id="notes-prompt">Как прошло, что было тяжело или легко</span><textarea id="notes"></textarea></label>
+    <div class="copyrow"><button type="button" id="copy" class="chip">Скопировать результаты</button><span id="copy-status" class="tag"></span></div>
+    <textarea id="copy-text" readonly hidden></textarea>
   </section>
 
   <hr>
@@ -277,6 +281,30 @@ async function flush() {
     if (dirty) { clearTimeout(timer); timer = setTimeout(flush, 1500); }
   }
 }
+
+function mapStateToText() {
+  const lines = [`${SESSION.title || "Тренировка"} (${SESSION.id})`];
+  SESSION.blocks.forEach(b => b.items.forEach(item => {
+    const st = exState(item.id);
+    const done = (st.sets || []).filter(Boolean).length;
+    const vals = Object.entries(st.f || {}).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`);
+    if (!done && !vals.length) return;
+    const sets = item.sets ? ` [${done}/${item.sets}]` : "";
+    lines.push(`- ${item.name}${sets}${vals.length ? " — " + vals.join("; ") : ""}`);
+  }));
+  if (state.notes) lines.push(`Заметки: ${state.notes}`);
+  return lines.join("\n");
+}
+
+document.getElementById("copy").addEventListener("click", () => {
+  const text = mapStateToText();
+  const status = document.getElementById("copy-status");
+  const box = document.getElementById("copy-text");
+  const fallback = () => { box.hidden = false; box.value = text; box.focus(); box.select(); status.textContent = "Выдели и скопируй текст ниже"; };
+  try {
+    navigator.clipboard.writeText(text).then(() => { status.textContent = "Скопировано — вставь в чат"; }, fallback);
+  } catch (e) { fallback(); }
+});
 
 buildPage(); buildChips(); bindInputs(); loadLocal(); render();
 setSave("Сохранено только на этом телефоне");

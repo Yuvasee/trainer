@@ -109,6 +109,7 @@ def build_payload(
         ],
         "headline": nudge.headline,
         "weight": _weight_series(nudge),
+        "waist": _waist_series(events),
         "sleep": _sleep_series(events, today),
         "recovery": _recovery_series(events, today),
         "steps": _steps_series(events, today),
@@ -187,6 +188,14 @@ def _weight_series(nudge: DailyNudge) -> dict[str, Any] | None:
         ],
         "target": target,
     }
+
+
+def _waist_series(events: list[Event]) -> list[dict[str, Any]]:
+    by_day: dict[date, float] = {}
+    for ev in events:
+        if ev["type"] == "waist":
+            by_day[_day(ev)] = ev["cm"]  # events are ts-sorted: latest per day wins
+    return [{"d": day.isoformat(), "cm": cm} for day, cm in sorted(by_day.items())]
 
 
 def _sleep_series(events: list[Event], today: date) -> dict[str, Any]:

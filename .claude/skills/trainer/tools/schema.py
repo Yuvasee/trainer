@@ -22,6 +22,7 @@ from typing import Any, Literal, NotRequired, TypedDict, get_args
 
 EventType = Literal[
     "weight",
+    "waist",
     "workout",
     "meal",
     "sleep",
@@ -74,6 +75,11 @@ class BaseEvent(TypedDict):
 
 class WeightEvent(BaseEvent):
     kg: float
+
+
+class WaistEvent(BaseEvent):
+    cm: float  # waist circumference at the navel, morning, relaxed exhale
+    notes: NotRequired[str]
 
 
 class WorkoutEvent(BaseEvent):
@@ -138,6 +144,7 @@ class NoteEvent(BaseEvent):
 
 Event = (
     WeightEvent
+    | WaistEvent
     | WorkoutEvent
     | MealEvent
     | SleepEvent
@@ -338,6 +345,11 @@ _ONE_TO_FIVE = _in_range(1, 5)
 _FIELD_SPECS: dict[EventType, _FieldSpec] = {
     "weight": _FieldSpec(
         required={"kg": float}, constraints={"kg": _strictly_positive}
+    ),
+    "waist": _FieldSpec(
+        required={"cm": float},
+        optional={"notes": str},
+        constraints={"cm": _in_range(40, 200)},
     ),
     "workout": _FieldSpec(
         required={"kind": str, "duration_min": float},

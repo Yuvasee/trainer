@@ -178,3 +178,26 @@ def test_supersede_applies_to_series(tmp_path: Path) -> None:
     nights = [p for p in payload["sleep"]["days"] if p["hours"] is not None]
     assert len(nights) == 1
     assert nights[0]["deep"] == 100  # the correction wins
+
+
+def test_payload_waist_lists_every_measurement(tmp_path: Path) -> None:
+    early = TODAY - timedelta(days=120)
+    recent = TODAY - timedelta(days=1)
+    log = _write_log(
+        tmp_path,
+        [
+            new_event("waist", ts=f"{early.isoformat()}T07:30:00", cm=97.0),
+            new_event("waist", ts=f"{recent.isoformat()}T07:30:00", cm=95.0),
+            new_event("waist", ts=f"{recent.isoformat()}T07:40:00", cm=94.5),
+        ],
+    )
+    payload = build_payload(
+        log_path=log,
+        profile_path=tmp_path / "x",
+        goals_path=tmp_path / "y",
+        today=TODAY,
+    )
+    assert payload["waist"] == [
+        {"d": early.isoformat(), "cm": 97.0},
+        {"d": recent.isoformat(), "cm": 94.5},  # a re-measure that day wins
+    ]

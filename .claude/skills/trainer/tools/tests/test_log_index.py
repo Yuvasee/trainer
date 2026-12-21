@@ -208,6 +208,30 @@ def test_views_match_report_supersede_rules(tmp_path: Path) -> None:
     assert {(ts, metric): value for ts, metric, value in rows} == expected_metrics
 
 
+def test_waist_view_has_cm_column(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    append_event(new_event("waist", ts="2026-12-21T07:31:00", cm=94.5), log)
+
+    _, rows = query_log_index("SELECT day, cm FROM waist", log)
+
+    assert rows == [("2026-12-21", 94.5)]
+
+
+def test_index_from_older_schema_is_rebuilt(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    append_event(new_event("weight", ts="2026-12-01T08:00:00", kg=90.5), log)
+    index_file = sync_log_index(log).index_file
+    conn = sqlite3.connect(index_file)
+    with conn:
+        conn.execute("UPDATE meta SET value = 'old' WHERE key = 'schema_version'")
+    conn.close()
+
+    result = sync_log_index(log)
+
+    assert result.rebuilt
+    assert result.added_events == 1
+
+
 def test_query_connection_is_read_only(tmp_path: Path) -> None:
     log = tmp_path / "log.jsonl"
     append_event(new_event("weight", ts="2026-12-01T08:00:00", kg=90.5), log)

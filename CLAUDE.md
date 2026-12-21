@@ -89,7 +89,7 @@ back programmatically. Full call signatures in SKILL.md.
   + an empty `log.jsonl` from `templates/`; never overwrites user data.
 - `cli.py log` — append/query/import the event log. Required fields in **bold**,
   others optional (type-checked, plus range/enum-checked, when present):
-  `weight {**kg**}`,
+  `weight {**kg**}`, `waist {**cm**, notes}` (navel, morning, 40–200),
   `workout {**kind**, **duration_min**, moving_min, distance_km, avg_hr, kcal,
   notes}` (`kind` normalized to a canonical vocabulary — `bike`→`cycling`,
   `core`/`calisthenics`→`strength`, `jog`→`run`; unknown kinds warn but log;
@@ -148,7 +148,7 @@ back programmatically. Full call signatures in SKILL.md.
   on low `readiness`), `today` (write `~/.trainer/today.md`). Degrades gracefully
   on missing data.
 - `cli.py dashboard` — generate `~/.trainer/dashboard.html`, a self-contained
-  offline page visualizing everything (weight bars+EMA, sleep stages+bedtime
+  offline page visualizing everything (weight bars+EMA, every waist measurement, sleep stages+bedtime
   vs the 23:30–00:00 target, HRV/RHR/stress/Body Battery/readiness minis,
   weekly training minutes by kind, steps, nutrition vs targets, nudge flags).
   All numbers come from `tools/report.py`/`tools/metrics.py` in Python; the

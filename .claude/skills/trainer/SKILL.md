@@ -84,6 +84,10 @@ python3 tools/cli.py log [--log FILE] list [--type <type>] [--since DATE] [--unt
 Event types & fields (✱ = required; others optional, type-checked + range/enum
 checked if present):
 - `weight` — `kg`✱
+- `waist` — `cm`✱ (40–200)`, notes`. Waist circumference: measured at the navel,
+  in the morning, on a relaxed exhale. Ask for it on Monday mornings. While the
+  scale is noisy (creatine, water, travel), it is the honest fat-loss signal.
+  The dashboard shows every measurement.
 - `workout` — `kind`✱`, duration_min`✱`, moving_min, distance_km, avg_hr, kcal,
   notes` — `kind` is normalized to a canonical vocabulary (`bike`→`cycling`,
   `core`/`calisthenics`→`strength`, `jog`→`run`); unknown kinds are accepted

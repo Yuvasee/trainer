@@ -186,6 +186,11 @@
     </div>
     <div class="chart-box"><svg id="ch-weight" viewBox="0 0 920 360" role="img" aria-label="Вес: столбики — взвешивания, линия — тренд EMA"></svg><div class="tooltip"></div></div>
     <details class="data-table"><summary>Данные таблицей</summary><div class="table-scroll" data-table="weight"></div></details>
+    <div id="waist-box" hidden>
+      <h3 style="font-size:13px;font-weight:500;color:var(--ink-2);margin:12px 0 2px">Талия, см · все замеры</h3>
+      <div class="chart-box"><svg id="ch-waist" viewBox="0 0 920 200" role="img" aria-label="Обхват талии по замерам"></svg><div class="tooltip"></div></div>
+      <details class="data-table"><summary>Замеры таблицей</summary><div class="table-scroll" data-table="waist"></div></details>
+    </div>
   </section>
 
   <section class="card" id="card-sleep" hidden>
@@ -384,6 +389,33 @@ function renderWeight() {
     [...days].reverse().map(p => [dShort(p.d), p.raw == null ? "—" : fmt(p.raw, 2), p.ema == null ? "—" : fmt(p.ema, 2)]));
 }
 
+// Waist is measured weekly at best, so it always shows the whole history:
+// a 30-day window would hold one or two points.
+function renderWaist() {
+  const points = DATA.waist || [];
+  if (!points.length) return;
+  document.getElementById("waist-box").hidden = false;
+  const svg = document.getElementById("ch-waist");
+  svg.innerHTML = "";
+  const first = new Date(points[0].d.slice(0, 8) + "01"), last = new Date(DATA.generated);
+  const days = [];
+  for (let t = first; t <= last; t = new Date(t.getTime() + 86400000)) days.push({ d: t.toISOString().slice(0, 10) });
+  const byDay = Object.fromEntries(points.map(p => [p.d, p.cm]));
+  days.forEach(p => { p.cm = byDay[p.d] ?? null; });
+  const vals = points.map(p => p.cm);
+  const lo = Math.floor(Math.min(...vals) - 1), hi = Math.ceil(Math.max(...vals) + 1);
+  const f = frame(svg, days, lo, hi, { yStep: hi - lo > 8 ? 2 : 1 });
+  const marked = days.map((p, i) => [p, i]).filter(([p]) => p.cm != null);
+  svg.appendChild(el("path", {d: marked.map(([p, i], k) => `${k ? "L" : "M"}${f.x(i).toFixed(1)},${f.y(p.cm).toFixed(1)}`).join(""),
+    fill:"none", stroke:css("--w-trend"), "stroke-width":2, "stroke-linejoin":"round", opacity:.6}));
+  marked.forEach(([p, i]) => {
+    svg.appendChild(el("circle", {cx:f.x(i), cy:f.y(p.cm), r:4.5, fill:css("--w-trend"), stroke:css("--card"), "stroke-width":2}));
+    svg.appendChild(el("text", {x:f.x(i), y:f.y(p.cm)-10, "text-anchor":"middle", "font-size":12, "font-weight":600, fill:css("--ink"), stroke:css("--card"), "stroke-width":3, "paint-order":"stroke"}, fmt(p.cm)));
+  });
+  hover(svg, days, f, p => p.cm == null ? null : tRow(css("--w-trend"), "талия", `${fmt(p.cm)} см`));
+  fillTable("waist", ["Дата", "Талия, см"], [...points].reverse().map(p => [dShort(p.d), fmt(p.cm)]));
+}
+
 function renderSleep() {
   const all = DATA.sleep.days;
   if (!all.length) return;
@@ -561,7 +593,7 @@ function fillTable(name, headers, rows) {
 
 // ---------- render orchestration ----------
 function renderAll() {
-  renderWeight(); renderSleep(); renderRecovery(); renderActivity(); renderNutrition();
+  renderWeight(); renderWaist(); renderSleep(); renderRecovery(); renderActivity(); renderNutrition();
 }
 const btnAll = document.getElementById("btn-all"), btn30 = document.getElementById("btn-30");
 function setRange(r) {

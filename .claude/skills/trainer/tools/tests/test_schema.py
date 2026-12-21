@@ -17,6 +17,7 @@ from tools.schema import (
 def test_event_types_cover_plan() -> None:
     assert set(EVENT_TYPES) == {
         "weight",
+        "waist",
         "workout",
         "meal",
         "sleep",
@@ -30,6 +31,7 @@ def test_event_types_cover_plan() -> None:
 def test_validate_accepts_each_type() -> None:
     samples = [
         {"ts": "2026-06-06T07:30:00", "type": "weight", "kg": 82.4},
+        {"ts": "2026-06-06T07:31:00", "type": "waist", "cm": 94.5, "notes": "navel"},
         {
             "ts": "2026-06-06T18:00:00",
             "type": "workout",
@@ -548,3 +550,8 @@ def test_recovery_stress_avg_accepted_and_satisfies_require_any() -> None:
         validate_event(
             {"ts": "2026-08-05T12:00:00", "type": "recovery", "stress_avg": 101}
         )
+
+
+def test_waist_rejects_implausible_cm() -> None:
+    with pytest.raises(SchemaError, match="waist.cm must be between 40 and 200"):
+        validate_event({"ts": "2026-06-06T07:30:00", "type": "waist", "cm": 9.45})

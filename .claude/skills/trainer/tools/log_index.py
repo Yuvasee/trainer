@@ -44,8 +44,6 @@ from tools.schema import (
     validate_event,
 )
 
-SCHEMA_VERSION = "1"
-
 RECOVERY_METRICS = tuple(
     name
     for name in event_field_names("recovery")
@@ -55,7 +53,7 @@ RECOVERY_METRICS = tuple(
 OBJECT_DESCRIPTIONS = {
     "events": "every valid log line as raw JSON (body); line = append order",
     "bad_lines": "log lines that failed JSON or schema validation",
-    "meta": "sync state: indexed bytes, prefix hash, schema version",
+    "meta": "sync state: indexed bytes, prefix hash, schema hash",
     "recovery_metric": "one row per (ts, metric), last value wins",
     "recovery": "recovery metrics pivoted to one row per ts",
 }
@@ -110,7 +108,8 @@ def sync_log_index(
     try:
         conn.execute("BEGIN")
         if rebuilt:
-            _create_schema(conn)
+            for statement in _build_schema_sql():
+                conn.execute(statement)
         conn.executemany(
             "INSERT INTO events (line, ts, day, type, source, body)"
             " VALUES (?, ?, ?, ?, ?, ?)",
@@ -122,7 +121,7 @@ def sync_log_index(
         _write_meta(
             conn,
             {
-                "schema_version": SCHEMA_VERSION,
+                "schema_version": _schema_version(),
                 "log_path": str(source.resolve()),
                 "indexed_bytes": str(complete_end),
                 "indexed_sha256": hashlib.sha256(log_bytes[:complete_end]).hexdigest(),
@@ -287,7 +286,7 @@ def _find_resume_point(
     except (KeyError, ValueError):
         return None
     if (
-        meta.get("schema_version") != SCHEMA_VERSION
+        meta.get("schema_version") != _schema_version()
         or meta.get("log_path") != str(source.resolve())
         or len(log_bytes) < indexed_bytes
         or hashlib.sha256(log_bytes[:indexed_bytes]).hexdigest()
@@ -326,23 +325,28 @@ def _map_log_chunk_to_rows(
     return rows, bad_rows, line_number
 
 
-def _create_schema(conn: sqlite3.Connection) -> None:
-    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    conn.execute(
+def _schema_version() -> str:
+    """Hash of the DDL, so a new event type or field rebuilds old indexes."""
+    return hashlib.sha256("\n".join(_build_schema_sql()).encode()).hexdigest()[:16]
+
+
+def _build_schema_sql() -> list[str]:
+    return [
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         "CREATE TABLE events (line INTEGER PRIMARY KEY, ts TEXT NOT NULL,"
-        " day TEXT NOT NULL, type TEXT NOT NULL, source TEXT, body TEXT NOT NULL)"
-    )
-    conn.execute("CREATE INDEX events_type_ts ON events (type, ts)")
-    conn.execute("CREATE INDEX events_day ON events (day)")
-    conn.execute(
+        " day TEXT NOT NULL, type TEXT NOT NULL, source TEXT, body TEXT NOT NULL)",
+        "CREATE INDEX events_type_ts ON events (type, ts)",
+        "CREATE INDEX events_day ON events (day)",
         "CREATE TABLE bad_lines (line INTEGER PRIMARY KEY,"
-        " error TEXT NOT NULL, raw TEXT NOT NULL)"
-    )
-    for etype in EVENT_TYPES:
-        if etype != "recovery":
-            conn.execute(_build_event_type_view_sql(etype))
-    conn.execute(_build_recovery_metric_view_sql())
-    conn.execute(_build_recovery_view_sql())
+        " error TEXT NOT NULL, raw TEXT NOT NULL)",
+        *(
+            _build_event_type_view_sql(etype)
+            for etype in EVENT_TYPES
+            if etype != "recovery"
+        ),
+        _build_recovery_metric_view_sql(),
+        _build_recovery_view_sql(),
+    ]
 
 
 def _build_event_type_view_sql(etype: EventType) -> str:

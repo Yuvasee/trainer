@@ -11,10 +11,12 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 import pytest
 
 import tools.cli as cli
+from tools.exercise_drawings import drawing_names, render_drawing
 from tools.workout_page import render_html, validate_session
 
 
@@ -117,3 +119,38 @@ def test_cli_rejects_invalid_session(
     assert cli.main(["workout-page", str(src), "--out", str(out)]) == 2
     assert not out.exists()
     assert "blocks: required" in capsys.readouterr().err
+
+
+def test_guide_drawing_is_embedded_once_per_name() -> None:
+    session = _session()
+    session["guide"][0]["drawing"] = "side_lying_rotation"
+    assert validate_session(session) == []
+    found = re.search(
+        r'<script id="drawings" type="application/json">(.*?)</script>',
+        render_html(session),
+        re.S,
+    )
+    assert found is not None
+    drawings = json.loads(found.group(1))
+    assert list(drawings) == ["side_lying_rotation"]
+    assert [bool(f["caption"]) for f in drawings["side_lying_rotation"]] == [True, True]
+
+
+def test_unknown_drawing_and_broken_substitute_are_reported() -> None:
+    session = _session()
+    session["guide"][0]["drawing"] = "no_such_exercise"
+    items = session["blocks"][0]["items"]
+    items[0]["substitute"] = {"name": "Push-up", "guide": "g-missing"}
+    items[1]["substitute"] = {"guide": "g-er"}
+    errors = validate_session(session)
+    assert any("unknown drawing 'no_such_exercise'" in e for e in errors)
+    assert any(".substitute.guide:" in e for e in errors)
+    assert any(".substitute.name:" in e for e in errors)
+
+
+@pytest.mark.parametrize("name", sorted(drawing_names()))
+def test_every_drawing_is_valid_svg_with_two_positions(name: str) -> None:
+    frames = render_drawing(name)
+    assert len(frames) == 2
+    for frame in frames:
+        assert ElementTree.fromstring(frame["svg"]).tag == "svg"

@@ -15,6 +15,7 @@
   --accent-ink: #ffffff;
   --accent-soft: #dcebe5;
   --bad: #a3322a;
+  --work: #d9642b;
   --font-display: "Barlow Condensed", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
   --font-body: "IBM Plex Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -22,12 +23,12 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #121715; --surface: #1b2220; --ink: #e7ece9; --muted: #9aa8a1; --line: #2d3733;
-    --accent: #5cc4a6; --accent-ink: #0d1412; --accent-soft: #1d3530; --bad: #f08a80; color-scheme: dark;
+    --accent: #5cc4a6; --accent-ink: #0d1412; --accent-soft: #1d3530; --bad: #f08a80; --work: #f08a4b; color-scheme: dark;
   }
 }
 :root[data-theme="dark"] {
   --bg: #121715; --surface: #1b2220; --ink: #e7ece9; --muted: #9aa8a1; --line: #2d3733;
-  --accent: #5cc4a6; --accent-ink: #0d1412; --accent-soft: #1d3530; --bad: #f08a80; color-scheme: dark;
+  --accent: #5cc4a6; --accent-ink: #0d1412; --accent-soft: #1d3530; --bad: #f08a80; --work: #f08a4b; color-scheme: dark;
 }
 * { box-sizing: border-box; }
 body {
@@ -84,6 +85,39 @@ textarea { min-height: 70px; resize: vertical; }
 .warn { color: var(--bad); }
 .tag { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
 hr { border: 0; border-top: 1px solid var(--line); margin: 0; }
+.jump { display: flex; flex-wrap: wrap; gap: 8px; }
+.jump a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 14px; border-radius: 22px; background: var(--accent-soft); color: var(--accent); font-weight: 600; text-decoration: none; }
+section[aria-labelledby] { scroll-margin-top: 12px; }
+.pair { font-size: 14px; color: var(--accent); font-weight: 600; }
+.card details { border-top: 1px solid var(--line); }
+.card summary { min-height: 44px; display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; font-size: 15px; list-style: none; }
+.card summary::-webkit-details-marker { display: none; }
+.card summary::before { content: "+"; font-size: 22px; line-height: 1; width: 1em; color: var(--accent); }
+.card details[open] > summary::before { content: "−"; }
+.howto { display: grid; gap: 10px; padding-bottom: 8px; }
+.howto p, .howto ol, .howto ul { margin: 0; }
+.howto ol, .howto ul { padding-left: 1.4em; display: grid; gap: 8px; }
+.howto .tag { font-family: var(--font-body); font-size: 14px; color: var(--ink); }
+.drawing { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.drawing figure { margin: 0; display: grid; gap: 4px; align-content: start; }
+.drawing svg { width: 100%; height: auto; display: block; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.drawing figcaption { font-size: 13px; line-height: 1.35; color: var(--muted); }
+.d-floor, .d-rail, .d-cable, .d-limb, .d-far, .d-torso, .d-arrow, .d-halo { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.d-floor { stroke: var(--line); stroke-width: 2; }
+.d-rail { stroke: var(--muted); stroke-width: 3; opacity: .5; }
+.d-cable { stroke: var(--muted); stroke-width: 1.5; }
+.d-gear { fill: var(--muted); opacity: .35; }
+.d-limb { stroke: var(--ink); stroke-width: 7; }
+.d-halo { stroke: var(--surface); stroke-width: 11; }
+.d-far { stroke: var(--muted); stroke-width: 6; }
+.d-torso { stroke: var(--ink); stroke-width: 12; }
+.d-wide { stroke-width: 16; }
+.d-head { fill: var(--ink); }
+.d-weight { fill: var(--muted); stroke: var(--surface); stroke-width: 1.5; }
+.d-axis { fill: var(--surface); }
+.d-works { stroke: var(--work); }
+.d-spot { fill: var(--work); }
+.d-arrow { stroke: var(--work); stroke-width: 3.5; }
 .copyrow { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 #copy-text { min-height: 160px; font: 13px var(--font-mono); }
 @media (prefers-reduced-motion: reduce) { .progress > i { transition: none; } }
@@ -94,6 +128,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 0; }
     <div class="eyebrow" id="eyebrow"></div>
     <h1 id="heading">Тренировка</h1>
     <p class="lede" id="lede"></p>
+    <nav class="jump" id="jump" aria-label="Тренировки" hidden></nav>
     <div class="bar">
       <div class="progress" aria-hidden="true"><i id="prog"></i></div>
       <span id="count" class="tag"></span>
@@ -118,7 +153,9 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 0; }
 </div>
 
 <script id="session" type="application/json">__SESSION__</script>
+<script id="drawings" type="application/json">__DRAWINGS__</script>
 <script>
+const DRAWINGS = JSON.parse(document.getElementById("drawings").textContent);
 const SESSION = JSON.parse(document.getElementById("session").textContent);
 const DOC_PATH = "sessions/" + SESSION.id;
 const LOCAL_KEY = "workout-" + SESSION.id;
@@ -138,6 +175,29 @@ function exState(id) {
   const s = state.ex[id] || (state.ex[id] = {});
   s.sets = s.sets || []; s.f = s.f || {};
   return s;
+}
+
+const GUIDE = Object.fromEntries((SESSION.guide || []).map(g => [g.id, g]));
+
+function drawingHtml(name) {
+  // SVG comes from our own generator, never from a viewer.
+  return `<div class="drawing">${DRAWINGS[name].map(f => `<figure>${f.svg}<figcaption>${esc(f.caption)}</figcaption></figure>`).join("")}</div>`;
+}
+function guideBodyHtml(g, withDrawing = true) {
+  return (withDrawing && g.drawing ? drawingHtml(g.drawing) : "")
+    + (g.tag ? `<p class="tag">${rich(g.tag)}</p>` : "")
+    + (g.text || []).map(p => `<p>${rich(p)}</p>`).join("")
+    + (g.steps ? `<ol>${g.steps.map(s => `<li>${rich(s)}</li>`).join("")}</ol>` : "")
+    + (g.bullets ? `<ul>${g.bullets.map(s => `<li>${rich(s)}</li>`).join("")}</ul>` : "")
+    + (g.warn ? `<p class="warn">${rich(g.warn)}</p>` : "")
+    + (g.after || []).map(p => `<p>${rich(p)}</p>`).join("");
+}
+function cardGuideHtml(item) {
+  if (!SESSION.guideInCards) return "";
+  const main = GUIDE[item.guide], sub = item.substitute;
+  return (main && main.drawing ? drawingHtml(main.drawing) : "")
+    + (main ? `<details><summary>Как делать, по шагам</summary><div class="howto">${guideBodyHtml(main, false)}</div></details>` : "")
+    + (sub ? `<details><summary>Занято? ${esc(sub.name)}</summary><div class="howto">${sub.target ? `<p class="target">${esc(sub.target)}</p>` : ""}${guideBodyHtml(GUIDE[sub.guide])}</div></details>` : "");
 }
 
 function buildPage() {
@@ -163,8 +223,9 @@ function buildPage() {
       const fields = item.fields || DEFAULT_FIELDS(item);
       card.innerHTML = `
         <div class="row1"><span class="num">${n}</span>
-          <div class="title"><strong></strong><span class="target"></span>${item.guide ? `<a href="#${esc(item.guide)}">${esc(SESSION.guideLink || "Как делать")}</a>` : ""}</div>
+          <div class="title"><strong></strong><span class="target"></span>${item.pair ? `<span class="pair">${esc(item.pair)}</span>` : ""}${item.guide && !SESSION.guideInCards ? `<a href="#${esc(item.guide)}">${esc(SESSION.guideLink || "Как делать")}</a>` : ""}</div>
         </div>
+        ${cardGuideHtml(item)}
         ${item.sets ? `<div class="sets" data-ex="${esc(item.id)}" data-n="${item.sets}" data-label="${esc(item.setLabel || "")}"></div>` : ""}
         <div class="fields">${fields.map(f => fieldHtml(item.id, f)).join("")}${item.ratio ? `<label>${esc(item.ratio.label)}<input id="ratio-${esc(item.id)}" readonly tabindex="-1" placeholder="—"></label>` : ""}</div>`;
       card.querySelector("strong").textContent = item.name;
@@ -175,16 +236,20 @@ function buildPage() {
   });
 
   const guide = document.getElementById("guide-wrap");
-  (SESSION.guide || []).forEach(g => {
+  const inCards = new Set(SESSION.guideInCards ? SESSION.blocks.flatMap(b => b.items.flatMap(i => [i.guide, i.substitute?.guide])) : []);
+  if (SESSION.guideInCards) {
+    const jump = document.getElementById("jump");
+    jump.hidden = false;
+    SESSION.blocks.forEach((b, i) => {
+      const a = document.createElement("a");
+      a.href = "#h-b" + i; a.textContent = b.short || b.heading;
+      jump.appendChild(a);
+    });
+  }
+  (SESSION.guide || []).filter(g => !inCards.has(g.id)).forEach(g => {
     const a = document.createElement("article");
     a.id = g.id; if (g.kind === "rule") a.className = "rule";
-    a.innerHTML = `<h3></h3>`
-      + (g.tag ? `<p class="tag">${rich(g.tag)}</p>` : "")
-      + (g.text || []).map(p => `<p>${rich(p)}</p>`).join("")
-      + (g.steps ? `<ol>${g.steps.map(s => `<li>${rich(s)}</li>`).join("")}</ol>` : "")
-      + (g.bullets ? `<ul>${g.bullets.map(s => `<li>${rich(s)}</li>`).join("")}</ul>` : "")
-      + (g.warn ? `<p class="warn">${rich(g.warn)}</p>` : "")
-      + (g.after || []).map(p => `<p>${rich(p)}</p>`).join("");
+    a.innerHTML = `<h3></h3>` + guideBodyHtml(g);
     a.querySelector("h3").textContent = g.title;
     guide.appendChild(a);
   });

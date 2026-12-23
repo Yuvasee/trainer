@@ -21,8 +21,13 @@ Session JSON shape (see ``validate_session`` for the exact rules):
           "fields": [{"key": "pain", "label": "...", "kind": "pain", "wide": true}],
           "ratio": {"of": ["left", "right"], "label": "Left vs right"}}]}],
      "guide": [{"id": "g-bench", "title": "...", "kind": "rule", "tag": "...",
-                "text": ["..."], "steps": ["..."], "bullets": ["..."],
-                "warn": "...", "after": ["..."]}]}
+                "drawing": "bulgarian", "text": ["..."], "steps": ["..."],
+                "bullets": ["..."], "warn": "...", "after": ["..."]}]}
+
+``drawing`` names a start/end drawing from ``tools/exercise_drawings.py``. With
+``"guideInCards": true`` an exercise's guide opens inside its own card instead of
+below the list, and an item may carry ``"substitute": {"name": "...",
+"target": "...", "guide": "g-..."}`` for when the machine is taken.
 
 ``pageTitle`` names the browser tab / Artifact (default "Тренировочный лист");
 keep it fixed per Artifact URL. The same page doubles as a week plan: blocks
@@ -45,12 +50,14 @@ if __package__ in (None, ""):
     # Direct-file execution: make `import tools.*` resolve against the skill dir.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tools.exercise_drawings import drawing_names, render_drawing  # noqa: E402
 from tools.paths import data_home, ensure_home  # noqa: E402
 
 TEMPLATE_PATH = Path(__file__).resolve().parent / "workout_page_template.html"
 PAGE_FILENAME = "workout_page.html"
 MARKER = "__SESSION__"
 TITLE_MARKER = "__TITLE__"
+DRAWINGS_MARKER = "__DRAWINGS__"
 DEFAULT_TITLE = "Тренировочный лист"
 FIELD_KINDS = ("decimal", "numeric", "text", "pain")
 # The id becomes one segment of the artifact db path `sessions/<id>`.
@@ -106,6 +113,8 @@ def validate_session(session: Any) -> list[str]:
     for key in ("pageTitle", "guideHeading", "guideLink", "setWord", "countLabel"):
         if key in session and not isinstance(session[key], str):
             errors.append(f"{key}: must be a string")
+    if not isinstance(session.get("guideInCards", False), bool):
+        errors.append("guideInCards: must be true or false")
     blocks = session.get("blocks")
     if not isinstance(blocks, list) or not blocks:
         errors.append("blocks: required non-empty list")
@@ -124,6 +133,8 @@ def validate_session(session: Any) -> list[str]:
             errors.append(f"{where}.id: required, starts with a letter")
         if not isinstance(g.get("title"), str) or not g["title"]:
             errors.append(f"{where}.title: required")
+        if "drawing" in g and g["drawing"] not in drawing_names():
+            errors.append(f"{where}.drawing: unknown drawing {g['drawing']!r}")
     seen: set[str] = set()
     for bi, block in enumerate(blocks):
         where = f"blocks[{bi}]"
@@ -147,12 +158,17 @@ def render_html(session: dict[str, Any]) -> str:
         template = TEMPLATE_PATH.read_text(encoding="utf-8")
     except OSError as exc:
         raise WorkoutPageError(f"cannot read template {TEMPLATE_PATH}: {exc}") from exc
-    if MARKER not in template or TITLE_MARKER not in template:
+    markers = (MARKER, TITLE_MARKER, DRAWINGS_MARKER)
+    if any(marker not in template for marker in markers):
         raise WorkoutPageError(f"template {TEMPLATE_PATH} lacks its markers")
-    # Inside <script>, "</" would end the block early.
-    payload = json.dumps(session, ensure_ascii=False).replace("</", "<\\/")
+    names = {g["drawing"] for g in session.get("guide", []) if "drawing" in g}
+    drawings = {name: render_drawing(name) for name in sorted(names)}
     title = html_escape(str(session.get("pageTitle") or DEFAULT_TITLE))
-    return template.replace(TITLE_MARKER, title, 1).replace(MARKER, payload)
+    return (
+        template.replace(TITLE_MARKER, title, 1)
+        .replace(DRAWINGS_MARKER, _map_data_to_script_json(drawings))
+        .replace(MARKER, _map_data_to_script_json(session))
+    )
 
 
 def write_page(session: dict[str, Any], out: Path | None = None) -> Path:
@@ -167,6 +183,11 @@ def write_page(session: dict[str, Any], out: Path | None = None) -> Path:
     except OSError as exc:
         raise WorkoutPageError(f"cannot write {out}: {exc}") from exc
     return out
+
+
+def _map_data_to_script_json(data: Any) -> str:
+    # Inside <script>, "</" would end the block early.
+    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
 
 
 def _validate_item(
@@ -192,6 +213,12 @@ def _validate_item(
     guide = item.get("guide")
     if guide is not None and guide not in guide_ids:
         errors.append(f"{where}.guide: no guide entry with id {guide!r}")
+    substitute = item.get("substitute")
+    if substitute is not None:
+        if not isinstance(substitute, dict) or not substitute.get("name"):
+            errors.append(f"{where}.substitute.name: required")
+        elif substitute.get("guide") not in guide_ids:
+            errors.append(f"{where}.substitute.guide: no such guide entry")
     keys: set[str] = set()
     fields = item.get("fields")
     if fields is not None:

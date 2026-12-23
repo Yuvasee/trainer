@@ -247,6 +247,13 @@ asking for a report.
    starting point). Every item names its target in `target`, links a `guide`
    entry with full technique cues, and asks for what you need back (picked
    weight, reps, pain via `"kind": "pain"`; L/R tests via `ratio`).
+   Set `"guideInCards": true` so the drawing and steps open inside the card.
+   Write for someone who has never seen the exercise: one exercise per card
+   (split a superset into two cards joined by `pair`), a plain-language name,
+   numbered steps, no unexplained jargon, a `drawing` from
+   `tools/exercise_drawings.py`, and a `substitute` with its own full guide for
+   anything that needs a machine. Add a missing drawing there and look at it
+   rendered; do not embed exercise photos unless their license allows it.
 2. `python3 tools/cli.py workout-page ~/.trainer/sessions/<file>.json` — it
    validates the session and writes `~/.trainer/workout_page.html`.
 3. Publish that file with the Artifact tool **to the URL stored in

@@ -237,15 +237,18 @@ function buildPage() {
 
   const guide = document.getElementById("guide-wrap");
   const inCards = new Set(SESSION.guideInCards ? SESSION.blocks.flatMap(b => b.items.flatMap(i => [i.guide, i.substitute?.guide])) : []);
-  if (SESSION.guideInCards) {
-    const jump = document.getElementById("jump");
-    jump.hidden = false;
-    SESSION.blocks.forEach((b, i) => {
-      const a = document.createElement("a");
-      a.href = "#h-b" + i; a.textContent = b.short || b.heading;
-      jump.appendChild(a);
-    });
-  }
+  const jumpTargets = SESSION.links?.length
+    ? SESSION.links.map(l => ({ href: l.url, text: l.label }))
+    : SESSION.guideInCards && SESSION.blocks.length > 1
+      ? SESSION.blocks.map((b, i) => ({ href: "#h-b" + i, text: b.short || b.heading }))
+      : [];
+  const jump = document.getElementById("jump");
+  jump.hidden = !jumpTargets.length;
+  jumpTargets.forEach(t => {
+    const a = document.createElement("a");
+    a.href = t.href; a.textContent = t.text;
+    jump.appendChild(a);
+  });
   (SESSION.guide || []).filter(g => !inCards.has(g.id)).forEach(g => {
     const a = document.createElement("article");
     a.id = g.id; if (g.kind === "rule") a.className = "rule";

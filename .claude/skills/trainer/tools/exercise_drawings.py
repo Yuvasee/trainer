@@ -678,12 +678,15 @@ def _from_above(
     ]
 
 
-def _reverse_fly_machine() -> list[Frame]:
+def _reverse_fly_machine(back_support: bool) -> list[Frame]:
+    pad = _box(76, 108, 124, 116) if back_support else _box(82, 60, 118, 68)
+    support = "спина на спинке" if back_support else "грудь на упоре"
+
     def frame(caption: str, hands: tuple[Point, Point], *extra: str) -> Frame:
         return Frame(
             caption,
             [
-                _box(82, 60, 118, 68),
+                pad,
                 *_from_above(hands, (None, None)),
                 _circle((78, 96), 8, "d-spot"),
                 _circle((122, 96), 8, "d-spot"),
@@ -694,9 +697,11 @@ def _reverse_fly_machine() -> list[Frame]:
         )
 
     return [
-        frame("Вид сверху. Старт: руки вперёд, грудь на упоре", ((88, 44), (112, 44))),
+        frame(f"Вид сверху. Старт: руки вперёд, {support}", ((88, 44), (112, 44))),
         frame(
-            "Руки в стороны, лопатки сходятся",
+            "Руки в стороны до линии плеч"
+            if back_support
+            else "Руки в стороны, лопатки сходятся",
             ((28, 88), (172, 88)),
             _arrow((72, 34), (34, 66), 10),
             _arrow((128, 34), (166, 66), -10),
@@ -1161,7 +1166,8 @@ _DRAWINGS: dict[str, list[Frame]] = {
     "pallof_press": _pallof_press(),
     "push_up": _push_up(),
     "reverse_crunch": _reverse_crunch(),
-    "reverse_fly_machine": _reverse_fly_machine(),
+    "reverse_fly_back_support": _reverse_fly_machine(back_support=True),
+    "reverse_fly_machine": _reverse_fly_machine(back_support=False),
     "romanian_deadlift": _romanian_deadlift(),
     "shoulder_press_machine": _shoulder_press(machine=True),
     "side_lying_abduction": _side_lying_abduction(),

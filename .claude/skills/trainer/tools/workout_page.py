@@ -29,6 +29,9 @@ Session JSON shape (see ``validate_session`` for the exact rules):
 below the list, and an item may carry ``"substitute": {"name": "...",
 "target": "...", "guide": "g-..."}`` for when the machine is taken.
 
+``"links": [{"label": "...", "url": "https://..."}]`` puts buttons to other pages
+under the title.
+
 ``pageTitle`` names the browser tab / Artifact (default "Тренировочный лист");
 keep it fixed per Artifact URL. The same page doubles as a week plan: blocks
 are days, items are tasks with ``"sets": 1`` and a ``setLabel``.
@@ -115,6 +118,7 @@ def validate_session(session: Any) -> list[str]:
             errors.append(f"{key}: must be a string")
     if not isinstance(session.get("guideInCards", False), bool):
         errors.append("guideInCards: must be true or false")
+    errors.extend(_validate_links(session.get("links", [])))
     blocks = session.get("blocks")
     if not isinstance(blocks, list) or not blocks:
         errors.append("blocks: required non-empty list")
@@ -188,6 +192,19 @@ def write_page(session: dict[str, Any], out: Path | None = None) -> Path:
 def _map_data_to_script_json(data: Any) -> str:
     # Inside <script>, "</" would end the block early.
     return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+
+
+def _validate_links(links: Any) -> list[str]:
+    if not isinstance(links, list):
+        return ["links: must be a list"]
+    errors: list[str] = []
+    for index, link in enumerate(links):
+        fields = link if isinstance(link, dict) else {}
+        if not isinstance(fields.get("label"), str) or not fields["label"]:
+            errors.append(f"links[{index}].label: required")
+        if not str(fields.get("url", "")).startswith("https://"):
+            errors.append(f"links[{index}].url: must start with https://")
+    return errors
 
 
 def _validate_item(

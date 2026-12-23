@@ -154,3 +154,13 @@ def test_every_drawing_is_valid_svg_with_two_positions(name: str) -> None:
     assert len(frames) == 2
     for frame in frames:
         assert ElementTree.fromstring(frame["svg"]).tag == "svg"
+
+
+def test_links_need_a_label_and_an_https_url() -> None:
+    session = _session()
+    session["links"] = [{"label": "Low day", "url": "https://example.com/a"}]
+    assert validate_session(session) == []
+    session["links"] = [{"url": "javascript:void(0)"}]
+    errors = validate_session(session)
+    assert "links[0].label: required" in errors
+    assert "links[0].url: must start with https://" in errors

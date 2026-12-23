@@ -254,6 +254,9 @@ asking for a report.
    `tools/exercise_drawings.py`, and a `substitute` with its own full guide for
    anything that needs a machine. Add a missing drawing there and look at it
    rendered; do not embed exercise photos unless their license allows it.
+   Keep one workout per page. For several workouts, give each its own session
+   file and Artifact, and keep the stored URL as a short start page whose
+   `links` lead to them; `profile.md` lists every page URL.
 2. `python3 tools/cli.py workout-page ~/.trainer/sessions/<file>.json` — it
    validates the session and writes `~/.trainer/workout_page.html`.
 3. Publish that file with the Artifact tool **to the URL stored in

@@ -119,6 +119,8 @@ section[aria-labelledby] { scroll-margin-top: 12px; }
 .d-spot { fill: var(--work); }
 .d-arrow { stroke: var(--work); stroke-width: 3.5; }
 [hidden] { display: none !important; }
+.nosave { position: sticky; top: 8px; z-index: 5; display: grid; gap: 4px; padding: 12px 14px; border-radius: 10px; background: var(--bad); color: var(--surface); font-size: 15px; }
+.nosave p { margin: 0; }
 .copyrow { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 #copy-text { min-height: 160px; font: 13px var(--font-mono); }
 @media (prefers-reduced-motion: reduce) { .progress > i { transition: none; } }
@@ -136,6 +138,11 @@ section[aria-labelledby] { scroll-margin-top: 12px; }
       <span id="save" class="save">Загрузка…</span>
     </div>
   </header>
+
+  <div id="nosave" class="nosave" role="alert" hidden>
+    <strong>Тренер не увидит эти отметки</strong>
+    <p id="nosave-text"></p>
+  </div>
 
   <div id="blocks" class="list" style="gap:28px"></div>
 
@@ -168,6 +175,7 @@ const DEFAULT_FIELDS = item => [
 const PAIN = ["", "0", "1", "2", "3", "4", "5+"];
 
 let state = { ex: {}, notes: "" };
+let hasUnsent = false;
 let ref = null, dirty = false, writing = false, timer = null;
 
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
@@ -348,14 +356,32 @@ function render() {
 }
 
 function setSave(text, s) { const el = document.getElementById("save"); el.textContent = text; el.dataset.s = s || ""; }
-function saveLocal() { try { localStorage.setItem(LOCAL_KEY, JSON.stringify(state)); } catch (e) {} }
-function loadLocal() { try { const v = localStorage.getItem(LOCAL_KEY); if (v) state = Object.assign(state, JSON.parse(v)); } catch (e) {} }
+function saveLocal(unsent) { try { localStorage.setItem(LOCAL_KEY, JSON.stringify({ ...state, unsent })); } catch (e) {} }
+function showNoSave(reason) {
+  document.getElementById("nosave").hidden = !reason;
+  document.getElementById("nosave-text").textContent = reason
+    ? `${reason} После тренировки нажми внизу «Скопировать результаты» и вставь их в чат.` : "";
+}
+function loadLocal() { try { const v = localStorage.getItem(LOCAL_KEY); if (!v) return;
+  const { unsent, ...saved } = JSON.parse(v);
+  state = Object.assign(state, saved); hasUnsent = !!unsent; } catch (e) {} }
+function mergeLocalIntoRemote(remote) {
+  const ex = JSON.parse(JSON.stringify(remote.ex || {}));
+  Object.entries(state.ex).forEach(([id, mine]) => {
+    const theirs = ex[id] || (ex[id] = {});
+    const sets = [...(theirs.sets || [])];
+    (mine.sets || []).forEach((on, k) => { if (on) sets[k] = true; });
+    theirs.sets = Array.from(sets, Boolean);
+    theirs.f = { ...theirs.f, ...Object.fromEntries(Object.entries(mine.f || {}).filter(([, v]) => v)) };
+  });
+  return { ex, notes: state.notes || remote.notes || "" };
+}
 function hasContent() {
   return !!state.notes || Object.values(state.ex).some(s => (s.sets || []).some(Boolean) || Object.values(s.f || {}).some(Boolean));
 }
 
 function queueSave() {
-  saveLocal();
+  saveLocal(true);
   dirty = true;
   if (!ref) { setSave("Сохранено только на этом телефоне"); return; }
   setSave("Сохраняю…");
@@ -368,9 +394,12 @@ async function flush() {
   try {
     await ref.set({ ...JSON.parse(JSON.stringify(state)), updatedAt: new Date().toISOString() });
     setSave(dirty ? "Сохраняю…" : "Сохранено");
+    showNoSave("");
+    if (!dirty) saveLocal(false);
   } catch (e) {
     dirty = true;
     setSave(e && e.code === "quota_exceeded" ? "Хранилище заполнено, данные только на телефоне" : "Не сохранилось, данные остались на телефоне", "err");
+    showNoSave("Записать не получилось: проверь связь и вход в свой аккаунт Claude.");
   } finally {
     writing = false;
     if (dirty) { clearTimeout(timer); timer = setTimeout(flush, 1500); }
@@ -411,16 +440,25 @@ if (SESSION.blockPages) {
 setSave("Сохранено только на этом телефоне");
 
 (async () => {
+  const signInHint = "Здесь нет входа в твой аккаунт Claude. Открой страницу в приложении Claude или войди на claude.ai в этом браузере.";
+  const slow = setTimeout(() => showNoSave(signInHint), 8000);
   const db = await (window.claude?.use ? window.claude.use("db") : Promise.resolve(null));
-  if (!db) return;
+  clearTimeout(slow);
+  if (!db) { showNoSave(signInHint); return; }
+  showNoSave("");
   ref = db.doc(DOC_PATH);
   let first = true;
   ref.onSnapshot(snap => {
     if (snap.metadata.hasPendingWrites || dirty || writing) return;
     if (snap.exists) {
       const d = snap.data();
+      if (first && hasUnsent) {
+        first = false; hasUnsent = false;
+        state = mergeLocalIntoRemote(d); render(); queueSave();
+        return;
+      }
       state = { ex: JSON.parse(JSON.stringify(d.ex || {})), notes: d.notes || "" };
-      saveLocal(); render();
+      saveLocal(false); render();
       setSave("Сохранено");
     } else if (first) {
       if (hasContent()) queueSave(); else setSave("Готово к записи");

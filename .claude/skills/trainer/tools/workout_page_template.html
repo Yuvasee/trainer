@@ -118,6 +118,7 @@ section[aria-labelledby] { scroll-margin-top: 12px; }
 .d-works { stroke: var(--work); }
 .d-spot { fill: var(--work); }
 .d-arrow { stroke: var(--work); stroke-width: 3.5; }
+[hidden] { display: none !important; }
 .copyrow { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 #copy-text { min-height: 160px; font: 13px var(--font-mono); }
 @media (prefers-reduced-motion: reduce) { .progress > i { transition: none; } }
@@ -211,6 +212,7 @@ function buildPage() {
   let n = 0;
   SESSION.blocks.forEach((block, bi) => {
     const sec = document.createElement("section");
+    if (SESSION.blockPages) { sec.dataset.page = block.page; n = 0; }
     sec.setAttribute("aria-labelledby", "h-b" + bi);
     sec.innerHTML = `<div class="block-head"><h2 id="h-b${bi}"></h2><p></p></div><div class="list"></div>`;
     sec.querySelector("h2").textContent = block.heading;
@@ -237,7 +239,7 @@ function buildPage() {
 
   const guide = document.getElementById("guide-wrap");
   const inCards = new Set(SESSION.guideInCards ? SESSION.blocks.flatMap(b => b.items.flatMap(i => [i.guide, i.substitute?.guide])) : []);
-  const jumpTargets = SESSION.links?.length
+  const jumpTargets = SESSION.blockPages ? [] : SESSION.links?.length
     ? SESSION.links.map(l => ({ href: l.url, text: l.label }))
     : SESSION.guideInCards && SESSION.blocks.length > 1
       ? SESSION.blocks.map((b, i) => ({ href: "#h-b" + i, text: b.short || b.heading }))
@@ -251,11 +253,34 @@ function buildPage() {
   });
   (SESSION.guide || []).filter(g => !inCards.has(g.id)).forEach(g => {
     const a = document.createElement("article");
+    if (g.startOnly) a.dataset.startOnly = "";
     a.id = g.id; if (g.kind === "rule") a.className = "rule";
     a.innerHTML = `<h3></h3>` + guideBodyHtml(g);
     a.querySelector("h3").textContent = g.title;
     guide.appendChild(a);
   });
+}
+
+function showBlockPage(name) {
+  const block = SESSION.blocks.find(b => b.page === name);
+  document.querySelectorAll("section[data-page]").forEach(s => { s.hidden = s.dataset.page !== block?.page; });
+  document.querySelectorAll("[data-start-only]").forEach(a => { a.hidden = !!block; });
+  document.getElementById("heading").textContent = block ? block.short || block.heading : SESSION.title;
+  document.getElementById("lede").textContent = (block ? block.lede : SESSION.lede) || "";
+  const jump = document.getElementById("jump");
+  jump.hidden = false;
+  jump.replaceChildren(...(block ? [{ page: "start", short: "← Все тренировки" }] : SESSION.blocks).map(b => {
+    const a = document.createElement("a");
+    a.href = "#" + b.page; a.textContent = b.short || b.heading;
+    a.addEventListener("click", e => {
+      e.preventDefault();
+      try { history.pushState(null, "", "#" + b.page); } catch (err) {}
+      showBlockPage(b.page);
+    });
+    return a;
+  }));
+  render();
+  scrollTo(0, 0);
 }
 
 function fieldHtml(exId, f) {
@@ -298,11 +323,13 @@ function render() {
   let total = 0, done = 0;
   document.querySelectorAll(".sets").forEach(box => {
     const s = exState(box.dataset.ex), n = +box.dataset.n;
+    const shown = !box.closest("section[hidden]");
     let all = true;
     for (let k = 0; k < n; k++) {
       const on = !!s.sets[k];
       document.getElementById(`chip-${box.dataset.ex}-${k}`).setAttribute("aria-pressed", on ? "true" : "false");
-      total++; if (on) done++; else all = false;
+      if (shown) { total++; if (on) done++; }
+      if (!on) all = false;
     }
     box.closest(".card").classList.toggle("done", all);
   });
@@ -375,6 +402,12 @@ document.getElementById("copy").addEventListener("click", () => {
 });
 
 buildPage(); buildChips(); bindInputs(); loadLocal(); render();
+if (SESSION.blockPages) {
+  const showFromHash = () => showBlockPage(location.hash.slice(1));
+  addEventListener("hashchange", showFromHash);
+  addEventListener("popstate", showFromHash);
+  showFromHash();
+}
 setSave("Сохранено только на этом телефоне");
 
 (async () => {

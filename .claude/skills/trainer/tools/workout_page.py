@@ -32,6 +32,11 @@ below the list, and an item may carry ``"substitute": {"name": "...",
 ``"links": [{"label": "...", "url": "https://..."}]`` puts buttons to other pages
 under the title.
 
+With ``"blockPages": true`` the page opens on a start view with a button per
+block and shows one block at a time; each block then needs a unique ``page``
+name (its ``#name`` in the URL). A guide rule with ``"startOnly": true`` stays on
+the start view.
+
 ``pageTitle`` names the browser tab / Artifact (default "Тренировочный лист");
 keep it fixed per Artifact URL. The same page doubles as a week plan: blocks
 are days, items are tasks with ``"sets": 1`` and a ``setLabel``.
@@ -139,6 +144,8 @@ def validate_session(session: Any) -> list[str]:
             errors.append(f"{where}.title: required")
         if "drawing" in g and g["drawing"] not in drawing_names():
             errors.append(f"{where}.drawing: unknown drawing {g['drawing']!r}")
+    if session.get("blockPages"):
+        errors.extend(_validate_block_pages(blocks))
     seen: set[str] = set()
     for bi, block in enumerate(blocks):
         where = f"blocks[{bi}]"
@@ -192,6 +199,20 @@ def write_page(session: dict[str, Any], out: Path | None = None) -> Path:
 def _map_data_to_script_json(data: Any) -> str:
     # Inside <script>, "</" would end the block early.
     return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+
+
+def _validate_block_pages(blocks: list[Any]) -> list[str]:
+    errors: list[str] = []
+    pages: set[str] = set()
+    for index, block in enumerate(blocks):
+        page = block.get("page") if isinstance(block, dict) else None
+        if not isinstance(page, str) or not _DOM_ID_RE.match(page):
+            errors.append(f"blocks[{index}].page: required, starts with a letter")
+        elif page in pages:
+            errors.append(f"blocks[{index}].page: duplicate {page!r}")
+        else:
+            pages.add(page)
+    return errors
 
 
 def _validate_links(links: Any) -> list[str]:

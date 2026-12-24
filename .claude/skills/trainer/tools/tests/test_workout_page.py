@@ -164,3 +164,15 @@ def test_links_need_a_label_and_an_https_url() -> None:
     errors = validate_session(session)
     assert "links[0].label: required" in errors
     assert "links[0].url: must start with https://" in errors
+
+
+def test_block_pages_need_unique_names() -> None:
+    session = _session()
+    session["blockPages"] = True
+    assert "blocks[0].page: required, starts with a letter" in validate_session(session)
+    session["blocks"][0]["page"] = "low1"
+    assert validate_session(session) == []
+    session["blocks"].append(
+        {**session["blocks"][0], "items": [{"id": "x", "name": "X"}]}
+    )
+    assert "blocks[1].page: duplicate 'low1'" in validate_session(session)
